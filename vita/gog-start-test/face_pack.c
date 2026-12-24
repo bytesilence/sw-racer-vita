@@ -1,0 +1,218 @@
+#include "face_pack.h"
+
+#if VITA_GOG_RACE_PLAY
+#include <arm_neon.h>
+#endif
+
+#include <math.h>
+#include <string.h>
+
+enum { FACE_ALPHA = 2, FACE_FOG = 0x200 };
+
+static uint32_t channel(double color)
+{
+    // The original stores channel * 255 as float before rounding to an integer.
+    const float scaled = (float)(color * 255.0);
+    float bits;
+    __asm__ volatile("vcvtr.s32.f32 %0, %1" : "=t"(bits) : "t"(scaled));
+    uint32_t packed;
+    memcpy(&packed, &bits, sizeof(packed));
+    return packed;
+}
+
+#if VITA_GOG_RACE_PLAY
+static bool neon_colors;
+static unsigned neon_vertices;
+
+void face_pack_set_neon(bool enabled)
+{
+    neon_colors = enabled;
+}
+
+// 11.29 (Punkt 44): marker face-pack-color-limit refuses colours above 64 as until 11.28 (see pack_face_vertices).
+static bool color_limit;
+
+void face_pack_set_color_limit(bool enabled)
+{
+    color_limit = enabled;
+}
+
+bool face_pack_neon_enabled(void)
+{
+    return neon_colors;
+}
+
+unsigned face_pack_neon_vertices(void)
+{
+    return neon_vertices;
+}
+
+static uint32_t pack_rgb_neon(float r, float g, float b)
+{
+    const float32x4_t rgb = {r, g, b, 0.0f};
+    const float32x4_t scaled = vmulq_n_f32(vminq_f32(rgb, vdupq_n_f32(1.0f)), 255.0f);
+    // The biased interval has unit spacing. The addition rounds every
+    // scaled channel to nearest even before we subtract the encoded bias.
+    const float32x4_t bias = vdupq_n_f32(0x1.8p23f);
+    const uint32x4_t bits = vsubq_u32(vreinterpretq_u32_f32(vaddq_f32(scaled, bias)), vreinterpretq_u32_f32(bias));
+    ++neon_vertices;
+    return (vgetq_lane_u32(bits, 0) << 16) | (vgetq_lane_u32(bits, 1) << 8) | vgetq_lane_u32(bits, 2);
+}
+#endif
+
+static double clamp_high(double value)
+{
+    return value > 1.0 ? 1.0 : value;
+}
+
+uint32_t pack_opaque_face_color(const float rgba[4], const float bias[4], int32_t lighting)
+{
+    if (lighting < 1 || lighting > 3) return UINT32_C(0xffffffff);
+    uint32_t color = 255;
+    for (unsigned i = 0; i < 3; ++i) {
+        const double value = lighting == 3 ? (float)(rgba[i] + bias[i]) : rgba[i];
+        color = (color << 8) | channel(clamp_high(value));
+    }
+    return color;
+}
+
+uint32_t pack_translucent_face_color(const float rgba[4], const float bias[4], int32_t lighting, double alpha)
+{
+    return (pack_opaque_face_color(rgba, bias, lighting) & UINT32_C(0x00ffffff))
+        | (channel(clamp_high(alpha)) << 24);
+}
+
+static double reciprocal(float depth)
+{
+    if (depth == 0.0f) {
+        return 0.0;
+    }
+    uint32_t bits;
+    memcpy(&bits, &depth, sizeof(bits));
+    bits = UINT32_C(0x7f000000) - bits;
+    float estimate;
+    memcpy(&estimate, &bits, sizeof(estimate));
+    return (2.0 - (double)depth * estimate) * estimate;
+}
+
+static uint32_t fog_color(const FacePack *face, float depth)
+{
+    uint32_t fog = 0;
+    if (depth <= face->fog_start) {
+        fog = 255;
+    } else if (depth < face->fog_end) {
+        fog = channel(1.0 - ((double)depth - face->fog_start) * face->fog_scale);
+    }
+    return (fog << 24) | UINT32_C(0x00ffffff);
+}
+
+bool pack_face_screen_quad(const FacePack *face, const PackedVertex *previous, PackedVertex *out, uint16_t *compare)
+{
+    if (face->count != 4 || face->lighting != 1 || (face->flags & FACE_FOG)
+        || !(face->near_plane >= 0x1p-16f && face->near_plane <= 1048576.0f)) return false;
+    const float *rgba = face->rgba[0];
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!(rgba[i] >= 0.0f && rgba[i] <= 1.0f) || face->xyz[i][2] != face->near_plane
+            || memcmp(face->rgba[i], rgba, sizeof(*face->rgba))
+            || !isfinite(face->uv[i][0]) || !isfinite(face->uv[i][1])) return false;
+    }
+
+    const float w = reciprocal(face->near_plane);
+    const uint32_t alpha = face->flags & FACE_ALPHA ? channel(rgba[3]) : 255;
+    const uint32_t color = (alpha << 24) | (channel(rgba[0]) << 16) | (channel(rgba[1]) << 8) | channel(rgba[2]);
+    for (unsigned i = 0; i < 4; ++i) {
+        out[i] = (PackedVertex){face->xyz[i][0], face->xyz[i][1], 0.0f, w, color, previous[i].specular,
+            (float)((double)face->uv[i][0] + face->uv_bias[0]), (float)((double)face->uv[i][1] + face->uv_bias[1])};
+    }
+    *compare = rgba[3] < 1.0f ? 0x0100 : 0x4000;
+    return true;
+}
+
+void pack_face_indices(unsigned first, unsigned count, uint16_t *triangles)
+{
+    unsigned current = 0, left = 1, right = count - 1;
+    for (unsigned i = 0; i < count - 2; ++i) {
+        *triangles++ = first + current;
+        *triangles++ = first + left;
+        *triangles++ = first + right;
+        current = (i & 1) ? right-- : left++;
+    }
+}
+
+bool pack_face_vertices(const FacePack *face, const PackedVertex *previous, PackedVertex *out,
+    uint16_t *x87_compare)
+{
+    const bool fog = (face->flags & FACE_FOG) != 0;
+    const bool transparent = (face->flags & FACE_ALPHA) != 0;
+    const bool vertex_colors = face->lighting >= 1 && face->lighting <= 3;
+    const bool color_bias = face->lighting == 3;
+    if (face->count == 0 || face->count > FACE_PACK_VERTEX_LIMIT
+        || !isfinite(face->near_plane)
+        || (fog && (!isfinite(face->fog_start) || !isfinite(face->fog_end)
+            || !isfinite(face->fog_scale) || fabsf(face->fog_scale) > 16.0f))) {
+        return false;
+    }
+
+    double alpha = 1.0;
+    // The corners of a sprite or letter share colour and depth. The same bits give the same result (09.81).
+    const float *known_color = NULL;
+    uint32_t known_diffuse = 0, known_depth = 0;
+    float known_z = 0, known_w = 0;
+    bool depth_known = false;
+    for (unsigned i = 0; i < face->count; ++i) {
+        const float *xyz = face->xyz[i];
+        const float *uv = face->uv[i];
+        const float *rgba = face->rgba[i];
+        if (!(xyz[2] >= 0.0f && xyz[2] <= 1048576.0f) || (xyz[2] != 0.0f && xyz[2] < 0x1p-16f)) {
+            return false;
+        }
+        uint32_t depth_bits;
+        memcpy(&depth_bits, &xyz[2], sizeof(depth_bits));
+        if (depth_known && depth_bits == known_depth && known_color && !memcmp(rgba, known_color, sizeof(*face->rgba))
+            && isfinite(uv[0]) && isfinite(uv[1])) {
+            out[i] = (PackedVertex){xyz[0], xyz[1], known_z, known_w, known_diffuse, fog ? fog_color(face, xyz[2]) : previous[i].specular,
+                (float)((double)uv[0] + face->uv_bias[0]), (float)((double)uv[1] + face->uv_bias[1])};
+            continue;
+        }
+        const double r = vertex_colors ? (color_bias ? (float)(rgba[0] + face->color_bias[0]) : rgba[0]) : 1.0;
+        const double g = vertex_colors ? (color_bias ? (float)(rgba[1] + face->color_bias[1]) : rgba[1]) : 1.0;
+        const double b = vertex_colors ? (color_bias ? (float)(rgba[2] + face->color_bias[2]) : rgba[2]) : 1.0;
+        alpha = vertex_colors ? rgba[3] : face->rgba[0][3];
+        if (color_bias && face->color_bias[3] != 1.0f) {
+            alpha += face->color_bias[3];
+        }
+        // 11.29 (Punkt 44): the original clamps r, g, b and alpha above 1.0 to 1.0 before * 255 (0x48e1ea-0x48e23e), so any larger value
+        // (also +inf) packs to 255 as clamp_high does. Only negative values below -64 and NaN still go to the original. The vehicle
+        // selection has a lighting mode 1 face with colour 255 in every picture: until 11.28 its whole face list of ≈ 1000 faces ran
+        // emulated (hangar_pack_batches x86=1, bridge at 0x48e027, 8 ms per picture).
+#if VITA_GOG_RACE_PLAY
+        const double high = color_limit ? 64.0 : INFINITY;
+#else
+        const double high = INFINITY;
+#endif
+        if (!(r >= -64.0 && r <= high && g >= -64.0 && g <= high && b >= -64.0 && b <= high && alpha >= -64.0 && alpha <= high)
+            || !isfinite(uv[0]) || !isfinite(uv[1])) {
+            return false;
+        }
+
+        const double w = reciprocal(xyz[2]);
+        const uint32_t a = transparent ? channel(clamp_high(alpha)) : 255;
+        const uint32_t rgb =
+#if VITA_GOG_RACE_PLAY
+            neon_colors && vertex_colors ? pack_rgb_neon((float)r, (float)g, (float)b) :
+#endif
+            (channel(clamp_high(r)) << 16) | (channel(clamp_high(g)) << 8) | channel(clamp_high(b));
+        const uint32_t diffuse = (a << 24) | rgb;
+        out[i] = (PackedVertex){xyz[0], xyz[1], xyz[2] == face->near_plane ? 0.0f : (float)(1.0 - w * face->near_plane),
+            (float)w, diffuse, fog ? fog_color(face, xyz[2]) : previous[i].specular,
+            (float)((double)uv[0] + face->uv_bias[0]), (float)((double)uv[1] + face->uv_bias[1])};
+        known_color = rgba;
+        known_diffuse = diffuse;
+        known_depth = depth_bits;
+        depth_known = true;
+        known_z = out[i].z;
+        known_w = out[i].rhw;
+    }
+    *x87_compare = alpha < 1.0 ? 0x0100 : alpha == 1.0 ? 0x4000 : 0;
+    return true;
+}

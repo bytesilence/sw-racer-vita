@@ -1,0 +1,474 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -284,6 +284,11 @@
+     endif()
+
+     set(EXTRA_CFLAGS "--extra-cflags=")
++    if(CMAKE_SYSTEM_NAME STREQUAL "Generic" AND CMAKE_C_COMPILER MATCHES "arm-vita-eabi")
++        set(ATOMIC_LINKAGE_FIX FALSE)
++        set(EXTRA_CFLAGS "${EXTRA_CFLAGS}-DUNICORN_VITA_HOST -D__unix__ ")
++        add_compile_definitions(UNICORN_VITA_HOST __unix__)
++    endif()
+     if(UNICORN_HAS_X86)
+         set(EXTRA_CFLAGS "${EXTRA_CFLAGS}-DUNICORN_HAS_X86 ")
+     endif()
+@@ -475,8 +480,10 @@
+         -D_FILE_OFFSET_BITS=64
+         -D_LARGEFILE_SOURCE
+         -Wall
+-        -fPIC
+-    )
++    )
++    if(NOT CMAKE_C_COMPILER MATCHES "arm-vita-eabi")
++        add_compile_options(-fPIC)
++    endif()
+     if (ATOMIC_LINKAGE_FIX)
+         add_compile_options(
+             -latomic
+--- a/glib_compat/grand.c
++++ b/glib_compat/grand.c
+@@ -232,0 +233,4 @@
++#ifdef UNICORN_VITA_HOST
++#include <psp2/kernel/threadmgr.h>
++#endif
++
+@@ -313,0 +318,3 @@
++#ifdef UNICORN_VITA_HOST
++        seed[3] = sceKernelGetThreadId();
++#else
+@@ -314,0 +322 @@
++#endif
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -529 +529 @@
+-    (uc_control_type)((type) | ((nr) << 26) | ((rw) << 30))
++    (uc_control_type)((type) | ((uint32_t)(nr) << 26) | ((uint32_t)(rw) << 30))
+@@ -607,0 +608,2 @@
++    // Encoded controls use the high bits even on compilers with short enums.
++    UC_CTL_FORCE_WIDTH = 0x7fffffff,
+--- /dev/null
++++ b/include/unicorn/vita-profile.h
+@@ -0,0 +1,30 @@
++#ifndef UNICORN_VITA_PROFILE_H
++#define UNICORN_VITA_PROFILE_H
++
++#include <stdint.h>
++
++typedef struct {
++    uint32_t calls;
++    uint32_t samples;
++    uint64_t sample_us;
++} UnicornVitaTiming;
++
++typedef struct {
++    UnicornVitaTiming open_domain;
++    UnicornVitaTiming close_domain;
++    UnicornVitaTiming sync_domain;
++    UnicornVitaTiming translate;
++    uint32_t cache_bytes;
++    uint32_t cache_flushes;
++    uint32_t cache_full;
++    uint64_t exact_translate_us;
++    uint64_t exact_flush_us;
++} UnicornVitaProfile;
++
++// Updated on the emulation thread and read on that same thread between guest calls.
++extern UnicornVitaProfile unicorn_vita_profile;
++extern int unicorn_vita_sample_guest_pc;
++extern uint32_t unicorn_vita_guest_pc;
++extern int unicorn_vita_exact_jit;
++
++#endif
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -18,6 +18,43 @@
+  */
+
+ #include "qemu/osdep.h"
++#ifdef UNICORN_VITA_HOST
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/sysmem.h>
++#include "unicorn/vita-profile.h"
++
++UnicornVitaProfile unicorn_vita_profile;
++int unicorn_vita_sample_guest_pc;
++uint32_t unicorn_vita_guest_pc;
++int unicorn_vita_exact_jit;
++
++static uint64_t vita_sample_start(UnicornVitaTiming *timing, unsigned interval)
++{
++    return ++timing->calls % interval == 0 ? sceKernelGetProcessTimeWide() : 0;
++}
++
++static void vita_sample_end(UnicornVitaTiming *timing, uint64_t start)
++{
++    if (start != 0) {
++        timing->sample_us += sceKernelGetProcessTimeWide() - start;
++        ++timing->samples;
++    }
++}
++
++static void vita_translate_end(uint64_t started, uint64_t exact_started)
++{
++    if (!exact_started) {
++        vita_sample_end(&unicorn_vita_profile.translate, started);
++        return;
++    }
++    const uint64_t ended = sceKernelGetProcessTimeWide();
++    unicorn_vita_profile.exact_translate_us += ended - exact_started;
++    if (started) {
++        unicorn_vita_profile.translate.sample_us += ended - started;
++        ++unicorn_vita_profile.translate.samples;
++    }
++}
++#endif
+ #include "qemu/units.h"
+ #include "qemu-common.h"
+
+@@ -824,7 +861,43 @@
+ }
+ #endif
+
+-#ifdef USE_STATIC_CODE_GEN_BUFFER
++#if defined(UNICORN_VITA_HOST)
++void free_code_gen_buffer(struct uc_struct *uc)
++{
++    TCGContext *ctx = uc->tcg_ctx;
++    if (ctx->initial_buffer) {
++        sceKernelFreeMemBlock(ctx->vita_vm);
++    }
++}
++
++static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
++{
++    TCGContext *ctx = uc->tcg_ctx;
++    // The Vita VM domain caps an allocation at 16 MiB.
++    size_t size = MIN(MAX(ctx->code_gen_buffer_size, 4 * MiB), 16 * MiB);
++    size = QEMU_ALIGN_UP(size, 1 * MiB);
++    for (;;) {
++        ctx->vita_vm = sceKernelAllocMemBlockForVM("UnicornTCG", size);
++        if (ctx->vita_vm >= 0 || size == 4 * MiB) {
++            break;
++        }
++        size = MAX(QEMU_ALIGN_DOWN(size / 2, 1 * MiB), 4 * MiB);
++    }
++    void *base = NULL;
++    if (ctx->vita_vm < 0) {
++        fprintf(stderr, "Unicorn Vita VM allocation: 0x%08x\n", (unsigned)ctx->vita_vm);
++        return NULL;
++    }
++    int result = sceKernelGetMemBlockBase(ctx->vita_vm, &base);
++    if (result < 0) {
++        sceKernelFreeMemBlock(ctx->vita_vm);
++        return NULL;
++    }
++    ctx->code_gen_buffer_size = size;
++    unicorn_vita_profile.cache_bytes = size;
++    return base;
++}
++#elif defined(USE_STATIC_CODE_GEN_BUFFER)
+ static uint8_t static_code_gen_buffer[DEFAULT_CODE_GEN_BUFFER_SIZE]
+     __attribute__((aligned(CODE_GEN_ALIGN)));
+
+@@ -1354,6 +1427,10 @@
+         goto done;
+     }
+
++#ifdef UNICORN_VITA_HOST
++    const uint64_t vita_flush_started = unicorn_vita_exact_jit ? sceKernelGetProcessTimeWide() : 0;
++#endif
++
+ #if 0
+     if (DEBUG_TB_FLUSH_GATE) {
+         size_t nb_tbs = tcg_nb_tbs(cpu->uc->tcg_ctx);
+@@ -1375,6 +1452,12 @@
+     page_flush_tb(cpu->uc);
+
+     tcg_region_reset_all(cpu->uc->tcg_ctx);
++#ifdef UNICORN_VITA_HOST
++    ++unicorn_vita_profile.cache_flushes;
++    if (vita_flush_started) {
++        unicorn_vita_profile.exact_flush_us += sceKernelGetProcessTimeWide() - vita_flush_started;
++    }
++#endif
+     /* XXX: flush processor icache at this point if cache flush is
+        expensive */
+     cpu->uc->tcg_ctx->tb_ctx.tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count + 1;
+@@ -1706,8 +1789,13 @@
+     int gen_code_size, search_size, max_insns;
+
+     assert_memory_lock();
+-#ifdef HAVE_PTHREAD_JIT_PROTECT
++#if defined(HAVE_PTHREAD_JIT_PROTECT) || defined(UNICORN_VITA_HOST)
+     tb_exec_unlock(cpu->uc);
++#endif
++#ifdef UNICORN_VITA_HOST
++    uint64_t vita_started = vita_sample_start(&unicorn_vita_profile.translate, 16);
++    uint64_t vita_exact_started = unicorn_vita_exact_jit
++        ? (vita_started ? vita_started : sceKernelGetProcessTimeWide()) : 0;
+ #endif
+     phys_pc = get_page_addr_code(env, pc);
+
+@@ -1733,6 +1821,10 @@
+  buffer_overflow:
+     tb = tcg_tb_alloc(tcg_ctx);
+     if (unlikely(!tb)) {
++#ifdef UNICORN_VITA_HOST
++        ++unicorn_vita_profile.cache_full;
++        vita_translate_end(vita_started, vita_exact_started);
++#endif
+         /* flush must be done */
+         tb_flush(cpu);
+         mmap_unlock();
+@@ -1849,6 +1941,9 @@
+      * TB visible in a consistent state.
+      */
+     existing_tb = tb_link_page(cpu->uc, tb, phys_pc, phys_page2);
++#ifdef UNICORN_VITA_HOST
++    vita_translate_end(vita_started, vita_exact_started);
++#endif
+     /* if the TB already exists, discard what we just translated */
+     if (unlikely(existing_tb != tb)) {
+         uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
+@@ -2187,6 +2282,36 @@
+         assert_executable(executable);
+     }
+ }
++#elif defined(UNICORN_VITA_HOST)
++static bool tb_exec_is_locked(struct uc_struct *uc)
++{
++    return !uc->tcg_ctx->vita_vm_writable;
++}
++
++static void tb_exec_change(struct uc_struct *uc, bool executable)
++{
++    TCGContext *ctx = uc->tcg_ctx;
++    if (ctx->vita_vm_writable != executable) {
++        return;
++    }
++    UnicornVitaTiming *timing = executable ? &unicorn_vita_profile.close_domain : &unicorn_vita_profile.open_domain;
++    uint64_t started = vita_sample_start(timing, 256);
++    int result = executable ? sceKernelCloseVMDomain() : sceKernelOpenVMDomain();
++    vita_sample_end(timing, started);
++    if (result >= 0 && executable && ctx->vita_dirty_end > ctx->vita_dirty_start) {
++        uintptr_t start = QEMU_ALIGN_DOWN(ctx->vita_dirty_start, 4096);
++        uintptr_t end = QEMU_ALIGN_UP(ctx->vita_dirty_end, 4096);
++        started = vita_sample_start(&unicorn_vita_profile.sync_domain, 16);
++        result = sceKernelSyncVMDomain(ctx->vita_vm, (void *)start, end - start);
++        vita_sample_end(&unicorn_vita_profile.sync_domain, started);
++        ctx->vita_dirty_start = ctx->vita_dirty_end = 0;
++    }
++    if (result < 0) {
++        fprintf(stderr, "Unicorn Vita VM domain: 0x%08x\n", (unsigned)result);
++        abort();
++    }
++    ctx->vita_vm_writable = !executable;
++}
+ #else /* not needed on non-Darwin platforms */
+ static bool tb_exec_is_locked(struct uc_struct *uc)
+ {
+--- a/qemu/accel/tcg/translator.c
++++ b/qemu/accel/tcg/translator.c
+@@ -34,0 +35,13 @@
++#ifdef UNICORN_VITA_HOST
++#include "unicorn/vita-profile.h"
++
++static void gen_vita_guest_pc(TCGContext *tcg_ctx, uint32_t pc)
++{
++    TCGv_ptr address = tcg_const_ptr(tcg_ctx, &unicorn_vita_guest_pc);
++    TCGv_i32 value = tcg_const_i32(tcg_ctx, pc);
++    tcg_gen_st_i32(tcg_ctx, value, address, 0);
++    tcg_temp_free_i32(tcg_ctx, value);
++    tcg_temp_free_ptr(tcg_ctx, address);
++}
++#endif
++
+@@ -86,0 +100,5 @@
++#ifdef UNICORN_VITA_HOST
++    if (unicorn_vita_sample_guest_pc) {
++        gen_vita_guest_pc(tcg_ctx, db->pc_first);
++    }
++#endif
+--- a/qemu/configure
++++ b/qemu/configure
+@@ -399 +399,3 @@
+-if check_define __linux__ ; then
++if check_define UNICORN_VITA_HOST ; then
++  targetos='Vita'
++elif check_define __linux__ ; then
+@@ -624,0 +627,3 @@
++;;
++Vita)
++  supported_os="yes"
+--- a/qemu/include/qemu/osdep.h
++++ b/qemu/include/qemu/osdep.h
+@@ -96,0 +97,5 @@
++#ifdef UNICORN_VITA_HOST
++#define sigjmp_buf jmp_buf
++#define sigsetjmp(env, savemask) setjmp(env)
++#define siglongjmp(env, value) longjmp(env, value)
++#endif
+@@ -114 +119 @@
+-#ifdef CONFIG_POSIX
++#if defined(CONFIG_POSIX) && !defined(UNICORN_VITA_HOST)
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -653,0 +654,5 @@
++#ifdef UNICORN_VITA_HOST
++    int32_t vita_vm;
++    bool vita_vm_writable;
++    uintptr_t vita_dirty_start, vita_dirty_end;
++#endif
+--- a/qemu/tcg/arm/tcg-target.h
++++ b/qemu/tcg/arm/tcg-target.h
+@@ -140,0 +141 @@
++#ifndef UNICORN_VITA_HOST
+@@ -141,0 +143 @@
++#endif
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -859,0 +860,4 @@
++#ifdef UNICORN_VITA_HOST
++    s->vita_dirty_start = (uintptr_t)buf0;
++    s->vita_dirty_end = (uintptr_t)buf1;
++#else
+@@ -860,0 +865 @@
++#endif
+@@ -3859,0 +3865,4 @@
++#ifdef UNICORN_VITA_HOST
++    s->vita_dirty_start = (uintptr_t)s->code_buf;
++    s->vita_dirty_end = (uintptr_t)s->code_ptr;
++#else
+@@ -3860,0 +3870 @@
++#endif
+--- a/qemu/util/osdep.c
++++ b/qemu/util/osdep.c
+@@ -64,0 +65,3 @@
++#elif defined(UNICORN_VITA_HOST)
++    errno = ENOTSUP;
++    return -1;
+@@ -77,0 +81,2 @@
++#elif defined(UNICORN_VITA_HOST)
++    return qemu_mprotect__osdep(addr, size, 0);
+@@ -86,0 +92,2 @@
++#elif defined(UNICORN_VITA_HOST)
++    return qemu_mprotect__osdep(addr, size, 0);
+--- a/qemu/util/oslib-posix.c
++++ b/qemu/util/oslib-posix.c
+@@ -30,0 +31,3 @@
++#ifdef UNICORN_VITA_HOST
++#include <malloc.h>
++#endif
+@@ -39 +42 @@
+-#ifndef __MINGW32__
++#if !defined(__MINGW32__) && !defined(UNICORN_VITA_HOST)
+@@ -120,0 +124,10 @@
++#elif defined(UNICORN_VITA_HOST)
++    size_t align = QEMU_VMALLOC_ALIGN;
++    void *ptr = qemu_try_memalign(align, size);
++    if (ptr != NULL) {
++        memset(ptr, 0, size);
++        if (alignment != NULL) {
++            *alignment = align;
++        }
++    }
++    return ptr;
+@@ -155,0 +169,2 @@
++#elif defined(UNICORN_VITA_HOST)
++    free(ptr);
+@@ -176 +191 @@
+-#ifndef __MINGW32__
++#if !defined(__MINGW32__) && !defined(UNICORN_VITA_HOST)
+--- a/qemu/util/pagesize.c
++++ b/qemu/util/pagesize.c
+@@ -14,0 +15,3 @@
++#ifdef UNICORN_VITA_HOST
++    uc->qemu_real_host_page_size = 4096;
++#else
+@@ -15,0 +19 @@
++#endif
+--- a/qemu/fpu/softfloat.c
++++ b/qemu/fpu/softfloat.c
+@@ -6031,0 +6032,54 @@
++
++#if defined(UNICORN_VITA_HOST) && (__ARM_FP & 8)
++typedef enum { VITA_FP_ADD, VITA_FP_SUB, VITA_FP_MUL, VITA_FP_DIV } VitaFloatOp;
++
++static inline bool vita_exact_double(floatx80 input, double *output)
++{
++    unsigned exponent = input.high & 0x7fff;
++    if (exponent < 0x3eff || exponent > 0x40ff
++        || (input.low & UINT64_C(0x80000000000007ff)) != UINT64_C(0x8000000000000000)) {
++        return false;
++    }
++    uint64_t bits = ((uint64_t)(input.high >> 15) << 63) | ((uint64_t)(exponent - 0x3c00) << 52)
++        | ((input.low & UINT64_C(0x7fffffffffffffff)) >> 11);
++    memcpy(output, &bits, sizeof(bits));
++    return true;
++}
++
++static inline __attribute__((always_inline)) bool vita_floatx80_binary(floatx80 a, floatx80 b,
++    float_status *status, VitaFloatOp operation, floatx80 *result)
++{
++    double lhs, rhs, native;
++    if (status->floatx80_rounding_precision != 64 || status->float_rounding_mode != float_round_nearest_even
++        || !vita_exact_double(a, &lhs) || !vita_exact_double(b, &rhs)) {
++        return false;
++    }
++    // Inputs are exactly representable and bounded so that the host operates on normal doubles.
++    // Execute one round-to-nearest instruction with clean flags and restore the host FP environment.
++    uint32_t saved, flags;
++#define VITA_DOUBLE_OP(instruction) \
++    __asm__ volatile("vmrs %0, fpscr\n\t" \
++        "vmsr fpscr, %5\n\t" \
++        instruction ".f64 %P2, %P3, %P4\n\t" \
++        "vmrs %1, fpscr\n\t" \
++        "vmsr fpscr, %0" \
++        : "=&r"(saved), "=&r"(flags), "=&w"(native) : "w"(lhs), "w"(rhs), "r"(0) : "memory")
++    switch (operation) {
++    case VITA_FP_ADD: VITA_DOUBLE_OP("vadd"); break;
++    case VITA_FP_SUB: VITA_DOUBLE_OP("vsub"); break;
++    case VITA_FP_MUL: VITA_DOUBLE_OP("vmul"); break;
++    case VITA_FP_DIV: VITA_DOUBLE_OP("vdiv"); break;
++    }
++#undef VITA_DOUBLE_OP
++    uint64_t bits;
++    memcpy(&bits, &native, sizeof(bits));
++    unsigned exponent = (bits >> 52) & 0x7ff;
++    unsigned sign = (bits >> 63) << 15;
++    *result = exponent == 0 ? make_floatx80(sign, 0)
++        : make_floatx80(sign | (exponent + 0x3c00), UINT64_C(0x8000000000000000) | (bits << 11));
++    if (flags & (1u << 4)) {
++        float_raise(float_flag_inexact, status);
++    }
++    return true;
++}
++#endif
+@@ -6034,0 +6089,6 @@
++#if defined(UNICORN_VITA_HOST) && (__ARM_FP & 8)
++    floatx80 native;
++    if (vita_floatx80_binary(a, b, status, VITA_FP_ADD, &native)) {
++        return native;
++    }
++#endif
+@@ -6059,0 +6120,6 @@
++#if defined(UNICORN_VITA_HOST) && (__ARM_FP & 8)
++    floatx80 native;
++    if (vita_floatx80_binary(a, b, status, VITA_FP_SUB, &native)) {
++        return native;
++    }
++#endif
+@@ -6084,0 +6151,6 @@
++#if defined(UNICORN_VITA_HOST) && (__ARM_FP & 8)
++    floatx80 native;
++    if (vita_floatx80_binary(a, b, status, VITA_FP_MUL, &native)) {
++        return native;
++    }
++#endif
+@@ -6146,0 +6219,6 @@
++#if defined(UNICORN_VITA_HOST) && (__ARM_FP & 8)
++    floatx80 native;
++    if (vita_floatx80_binary(a, b, status, VITA_FP_DIV, &native)) {
++        return native;
++    }
++#endif

@@ -1,0 +1,5 @@
+# Python packages for release/build_vpk.sh (exact versions: the generated code depends on them).
+capstone==5.0.7
+unicorn==2.1.4
+# For the LiveArea images (optional; on macOS the system tool sips works too).
+pillow

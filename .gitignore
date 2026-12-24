@@ -1,0 +1,9 @@
+# Build output and everything made from your copy of the game: never commit or share it.
+build/
+.venv/
+__pycache__/
+vita/gog-start-test/smush_tables.h
+vita/gog-start-test/sce_sys/*.png
+vita/gog-start-test/sce_sys/livearea/contents/*.png
+*.vpk
+.DS_Store

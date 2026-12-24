@@ -1,0 +1,4 @@
+# Keep LF line endings on every system: the build scripts run in Linux, WSL or macOS shells.
+* text=auto eol=lf
+*.gcda binary
+release/psvshell/* binary
