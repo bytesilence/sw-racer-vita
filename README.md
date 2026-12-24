@@ -38,9 +38,10 @@ the PC version and a target of 30 fps in races.
   message and ends. [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D) extracts it on the Vita.
 - **About 550 MB free on `ux0:`.**
 - **Recommended plugins:**
-  - [**PSVshell**](https://github.com/Electry/PSVshell) with a profile for 500 MHz CPU, 222 MHz GPU and 222 MHz bus.
-    Without it the game runs at 444 MHz and noticeably slower. The profile is included: copy `release/psvshell/BYTS00001`
-    to `ur0:data/PSVshell/profiles/`. Higher clocks drain the battery faster.
+  - [**PSVshell**](https://github.com/Electry/PSVshell), set to the maximum clocks for this game: 500 MHz CPU, 222 MHz
+    GPU, 222 MHz bus and 166 MHz XBAR. Without it the game runs at 444 MHz and noticeably slower. Set the clocks in the
+    PSVshell menu and save a profile, or copy the included profile `release/psvshell/BYTS00001` to
+    `ur0:data/PSVshell/profiles/`. Higher clocks drain the battery faster.
   - **CapUnlocker.** It lets the game use the fourth CPU core for a helper thread. Without it the helper shares a core
     with the renderer and the game runs a little slower.
 
@@ -169,10 +170,11 @@ The result is `build/vpk/SW-Racer-Vita-0.9.0-beta.1.vpk`. Later builds reuse the
    2,600 files. Afterwards these must exist: `ux0:data/SW_RACER/SWEP1RCR.EXE` and `ux0:data/SW_RACER/data/`.
 3. **Copy the VPK to the Vita and install it with VitaShell.** VitaShell warns about extended permissions. That is
    expected.
-4. **Optional:** copy the PSVshell profile `release/psvshell/BYTS00001` to `ur0:data/PSVshell/profiles/`
-   (see [Requirements](#requirements)).
+4. **Optional:** set PSVshell to the maximum clocks for the game, or copy the included profile
+   `release/psvshell/BYTS00001` to `ur0:data/PSVshell/profiles/` (see [Requirements](#requirements)).
 
-If game files or `libshacccg.suprx` are missing, the game says so at start.
+If game files or `libshacccg.suprx` are missing, or the `SWEP1RCR.EXE` is not the supported version, the game says so at
+start.
 
 Starting takes about half a minute until the intro videos. The first start takes a few seconds longer, because the
 game prepares its shaders once.
@@ -186,15 +188,15 @@ To update, install the new VPK over the old one. Game data and saves stay where 
 | R | Accelerate |
 | L | Brake |
 | Left stick | Steer (analog) |
-| Right stick | Tilt |
+| Right stick (left/right) | Tilt |
 | Cross | Boost |
 | Square | Slide |
 | Triangle | Repair |
 | Select | Camera |
-| Start | Pause |
+| Start or Circle | Pause |
 
 **Menus:**
-- The left stick jumps between items, the D-pad moves the pointer.
+- The left stick and the D-pad both move between items, one item per press.
 - Cross confirms, Circle goes back.
 - Creating a pilot opens the Vita keyboard.
 
@@ -212,8 +214,8 @@ Each start writes a log to `ux0:data/SW_RACER/logs/`. The newest 20 logs are kep
 ## Performance
 
 Races run at about 30–40 fps on a Vita at 500 MHz with the recommended plugins, depending on the track and the number of
-opponents nearby. For example, Boonta Training Course runs at about 40 fps, and Spice Mine Run at about 30–33 fps on
-average with short drops in its heaviest section.
+opponents nearby. For example, Boonta Training Course runs at about 40 fps, and Spice Mine Run at about 30 fps on
+average, with drops to about 20–25 fps in the open mine section.
 
 - The graphics settings are tuned for the Vita. Changing them in the game's options menu may cost performance.
 - Some screens outside the race run slower than the race: the vehicle selection runs at about 23 fps, and switching
@@ -223,6 +225,12 @@ average with short drops in its heaviest section.
 
 - At the start of a race, the energy binder between the engines can show parts of the scenery behind it for a moment.
 - The first time the hangar opens, a small broken model can appear in the background. It is gone after leaving the screen.
+- In the hangar, the large creature behind the pod can have a wrong texture on its head and a missing neck.
+- After most scene changes, including the start of a race, parts of the 3D scene are missing for a second or two until
+  everything is loaded.
+- A 3D frame can flash briefly just before the intro videos.
+- At the end of a race, the track can disappear for a moment before the menu appears.
+- The winner ceremony cannot be skipped, and it pauses for a while before the menu appears.
 - The shadows of pods have shown wrong shapes in some test versions. Please report it if you see it.
 - Multiplayer is not supported.
 
@@ -270,7 +278,7 @@ Around that:
 - [SW_RACER_RE](https://github.com/tim-tim707/SW_RACER_RE): reverse engineering of the game, used as the reference for
   names and addresses.
 - [pcrecomp](https://github.com/sp00nznet/pcrecomp): the x86 lifter that the static recompilation is built on.
-- [VitaSDK](https://vitasdk.org): toolchain and libraries for the PS Vita.
+- [VitaSDK](https://vitasdk.org): toolchain and libraries for the PS Vita, including zlib.
 - [vitaGL](https://github.com/Rinnegatamante/vitaGL), [vitaShaRK](https://github.com/Rinnegatamante/vitaShaRK) and
   math-neon: OpenGL, runtime shader compilation and math for the Vita.
 - [Unicorn Engine](https://www.unicorn-engine.org): CPU emulator for the parts of the game code that are not translated.
