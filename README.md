@@ -291,6 +291,8 @@ The port's own code is licensed under the **GNU General Public License, version 
 version** (GPL-2.0-or-later). See [LICENSE](LICENSE).
 
 - The patch to Unicorn (`vita/unicorn-test/unicorn-vita.patch`) belongs to Unicorn and is under its license (GPL-2.0).
+- The icon and pictures in `release/artwork/` are original artwork of this project, drawn in code without any game or
+  Star Wars material, and are under the same license as the code.
 - The libraries the VPK uses have their own licenses, see [THIRD_PARTY.md](THIRD_PARTY.md).
 - The code, tables and images that the build script creates from your copy of the game are not covered by this license.
   They stay on your PC and in your VPK. Do not distribute them.

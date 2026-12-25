@@ -2,3 +2,4 @@
 * text=auto eol=lf
 *.gcda binary
 release/psvshell/* binary
+release/artwork/* binary
