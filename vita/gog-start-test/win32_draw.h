@@ -1,6 +1,7 @@
 #ifndef VITA_WIN32_DRAW_H
 #define VITA_WIN32_DRAW_H
 
+#include "surface_slots.h"
 #include "vita_graphics.h"
 #include "win32_callback.h"
 
@@ -14,6 +15,7 @@ enum {
     WIN32_DRAW_METHOD_SLOTS = 64,
     WIN32_DRAW_DEVICE_COUNT = 8,
     WIN32_DRAW_SURFACE_COUNT = 2048,
+    WIN32_DRAW_DEPTH_KEPT = 188,
     WIN32_DRAW_SURFACE_SLABS = 208,
     WIN32_DRAW_PALETTE_COUNT = 4,
     WIN32_DRAW_PALETTE_ENTRIES = 256,
@@ -60,7 +62,10 @@ typedef struct {
 typedef struct {
     void *pixels;
     uint32_t address, bytes;
-    unsigned next;
+    // 11.50: a whole fill that nobody has read yet (win32_draw.c buffer_pixels).
+    bool fill_waits;
+    uint16_t fill_color;
+    uint32_t fill_count;
 } Win32DrawBuffer;
 
 typedef struct {
@@ -101,7 +106,9 @@ typedef struct {
     Win32DrawBuffer *buffers;
     void *surface_slabs[WIN32_DRAW_SURFACE_SLABS];
     int32_t surface_slab_blocks[WIN32_DRAW_SURFACE_SLABS];
-    unsigned first_buffer, surface_generation;
+    SurfaceSlots *slots;     // the places of the buffers
+    SlotSet used_surfaces;
+    unsigned surface_generation;
     unsigned live_surfaces, peak_surfaces, material_surface_borrows;
     Win32DrawPalette palettes[WIN32_DRAW_PALETTE_COUNT];
     Win32Device3 d3d_devices[WIN32_D3D_DEVICE_COUNT];
@@ -121,6 +128,8 @@ typedef struct {
     unsigned render_state_changes;
     unsigned texture_stage_changes;
     unsigned surface_copies;
+    bool fill_at_once;  // marker backbuffer-fill-old
+    unsigned fills_put_off, fills_made_good;
     unsigned loaded_textures;
     unsigned drawn_batches, drawn_triangles, gpu_frames;
 #if VITA_GOG_RACE_PLAY
@@ -138,8 +147,15 @@ typedef struct {
     unsigned boonta_previous_world, boonta_previous_hud, boonta_previous_mixed, boonta_previous_draws;
     unsigned depth_captures, depth_sun_case[2];
     bool depth_ahead, depth_linear, depth_linear_audit;
-    bool sun_depth_trace, depth_previous, depth_points_trace;
-    unsigned depth_previous_hits, depth_previous_missing, depth_previous_stale;
+    bool sun_depth_trace, depth_previous, depth_points_trace, depth_new_wait;
+    unsigned depth_previous_hits, depth_previous_missing, depth_previous_stale, depth_new_pictures, depth_new_points, depth_unanswered;
+    unsigned depth_kept_pictures, depth_kept_points;
+    // 11.53: the last depth value each sun cell, pod and streak got, and in which picture (0: none), for a picture without a query.
+    struct {
+        const VitaGraphicsTarget *target;
+        unsigned load, frame[WIN32_DRAW_DEPTH_KEPT];
+        uint16_t value[WIN32_DRAW_DEPTH_KEPT];
+    } depth_last;
     unsigned sun_trace_load, sun_trace_previous, sun_trace_state, sun_trace_streak;
     unsigned sun_trace_cases, sun_trace_capture;
     unsigned sun_trace_count, sun_trace_capture_record;

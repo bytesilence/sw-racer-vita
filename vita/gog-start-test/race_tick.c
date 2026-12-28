@@ -1,10 +1,17 @@
 #include "race_tick.h"
 #include "thread_load.h"
 #include "race_view_serial.h"
+#if VITA_GOG_RACE_PLAY
+#include "unicorn_ledger.h"
+#endif
 #if VITA_GOG_NATIVE
 #include "race_native.h"
 #include "race_native_worker.h"
 #include "frame_image.h"
+#if VITA_GOG_FRAME_GAP
+#include "frame_gap.h"
+#endif
+#include "load_paths.h"
 #include "core3_helper.h"
 #include "worker_samples.h"
 #endif
@@ -14,6 +21,7 @@
 #if VITA_GOG_RACE_PLAY
 #include "gog_start.h"
 #include "static_track.h"
+#include "vertex_light.h"
 #include "world_renderer.h"
 #include "wide_view.h"
 #include "win32_draw.h"
@@ -43,6 +51,7 @@
 #endif
 #if VITA_GOG_RACE_HUD || VITA_GOG_RACE_LIST
 #include "race_drive.h"
+#include "text_entry.h"
 #endif
 #if VITA_GOG_RACE_LIST
 #include "face_pack_live.h"
@@ -150,6 +159,21 @@ uint64_t race_tick_native_await_steps;  // race_native.c reports it
 uint64_t race_tick_native_view_due;  // scene worker passed a game fiber's await
 static unsigned native_tick_frames, native_page_count = ~0u;
 static const Shared *native_page_draw;
+// 11.37: the pixels of the surfaces, one entry per slab of win32_draw.c. They stay out of shared[], which the dispatcher searches.
+// Until 11.36 the translations reached them only through uc_mem_read and uc_mem_write (the alpha loops of the texture loader: one
+// call per pixel). The page of the COM objects and their method tables is mapped for reads: two or three reads per device call.
+static struct {
+    uint32_t start, size;
+    uint8_t *bytes;
+} surface_memory[WIN32_DRAW_SURFACE_SLABS];
+static unsigned surface_memory_count;
+// 11.43: the pages with the objects and method tables of sound and input (race_tick_method_page), out of shared[] for the same reason.
+enum { METHOD_PAGES = 2 };
+static struct {
+    uint32_t start;
+    uint8_t *bytes;
+} method_pages[METHOD_PAGES];
+static unsigned method_page_count;
 static void native_fail(uint32_t address, unsigned reason);
 static bool native_tick_region;
 #endif
@@ -249,6 +273,14 @@ static struct {
     unsigned at, filled;
     bool early;
 } image_pace;
+// 11.50: every fourth handover of a picture, mark by mark; one time stamp costs about 2 us. sums[HANDOFF_JOINED]: from the end on CPU2
+// (or from the arrival of the game thread, if that was later) until the game thread goes on.
+enum { HANDOFF_EVERY = 4 };
+static struct {
+    uint64_t at[HANDOFF_MARKS], sums[HANDOFF_MARKS], all, most, copied, start_us;
+    unsigned joins, pictures, late, starts;
+    bool on;
+} handoff;
 extern bool race_worker_direct;  // the translations of CPU2 run through the scene tree (worker_direct_allowed)
 extern bool race_game_direct;    // 10.27: those of the game thread do, only in the viewport region of a menu (menu_direct_blocked)
 static bool menu_direct_off;     // marker menu-direct-off: the menu pictures through the dispatcher as until 10.26
@@ -258,6 +290,10 @@ static bool direct_host_off;  // marker race-host-emulated: Win32 and input call
 // 11.34 (main list step 3): the same host calls also in the menus (keyboard, pad, cursor, timer; 11.32: four bridges per menu picture,
 // 0.2-0.26 ms each). Marker menu-host-emulated: in the menus through the emulator as until 11.33.
 static bool menu_host_emulated;
+static unsigned menu_host_calls[RACE_MENU_HOST_DRAW + 1];  // 11.37: calls of the loaders and menus without the emulator, by kind
+static bool worker_draw_off;  // 11.46, marker worker-draw-dispatch: Direct3D calls of CPU2 through the dispatcher as until 11.45
+static bool worker_colors_off, worker_light_off;  // 11.46, markers worker-colors-old and worker-light-old: the translations
+static bool node_counters;  // 11.50, marker scene-node-counters: see count_scene_node
 static bool worker_direct_off;  // marker scene-parallel-dispatch: the scene tree of CPU2 through the dispatcher as until 09.79
 static const char scene_early_world_marker[] = "ux0:/data/SW_RACER/race-scene-early-world.txt";
 enum { SCENE_MATERIAL_SEEN = 1024, SCENE_MATERIAL_MISSES = 96 };
@@ -755,7 +791,7 @@ enum { POD_LOD_COMPARE = 0x004707f4, POD_LOD_FAR = 0x004707fd, PREVIEW_ALLOC = 0
     PLAYER_CONTROL = 0x0046bec0, AUTOPILOT_CONTROL = 0x0046bb70 };
 enum { POD_LOD_ORIGINAL_DISTANCE = 100, POD_LOD_PREVIOUS_DISTANCE = 65, POD_LOD_MINIMUM_DISTANCE = 50,
     POD_LOD_NEAR_DISTANCE = 35, POD_LOD_CLOSE_DISTANCE = 0 };
-static bool mesh_native, earlier_pod_lod, hud_occlusion_arm;
+static bool mesh_native, earlier_pod_lod, hud_occlusion_arm, hud_occlusion_off;
 static int32_t pod_lod_distance;
 static bool hangar_native, hangar_disabled, hangar_pack_direct;
 static bool hangar_tick;
@@ -826,29 +862,65 @@ static struct {
 // track spline (up to 11 s) and the meshes the first picture converts (6 s). They are translated, but nothing starts a region while
 // a race or the main menu loads. The hooks stop the emulator at their entry and run each call whole as a translation.
 // Written without leading zeros: generate_native_functions.py takes 0x00... for an address with host work.
-enum { LOAD_SPLINE = 0x47f6f0, LOAD_MESH = 0x432d30, LOAD_NORMALS = 0x409290 };
+// 11.38: the model loader (reading, unpacking, byte order, textures of a model) and the sprite loader ran block by block in the
+// emulator, ≈ 4.9 s per load. Both call trees are translated since 11.37. Marker load-models-emulated: as until 11.37.
+// 11.42: the TGA pictures (swrSprite_GetTextureFromTGA: reading, tiles, conversion to 16 bit). The hangar loads 79 of them at the start
+// and again after every race; four of 640 x 480 took 5 s in the emulator. Marker load-tga-emulated: as until 11.41.
+// 11.43: the pass over the new models (rdModel_BuildSceneNoDraw). The model loader sets 0x50c600, and the next viewport call first walks
+// the whole scene without drawing it, to convert every mesh. As an island of its own it saves two stops of the emulator per mesh (up to
+// 1360 meshes) and the translation of its code by the JIT; the meshes and normals inside it no longer count as islands. At a menu page
+// change it runs translated since 10.46. Marker load-scene-emulated: as until 11.42.
+// 11.43: the release of the old models and textures at the beginning of every load (swrAssetBuffer_ResetToIndex), 0.25 to 0.3 s in the
+// emulator, most of it daFree. Marker load-free-emulated: as until 11.42.
+// 11.44: the settings pages (swrRace_SettingsMenu, once per start): 48 functions that run once, ≈ 1.5 s in the emulator, nearly all of it
+// for their translation by the JIT. They have no whole translation, but blocks (the menus use them): this island runs block by block.
+// Marker load-settings-emulated: as until 11.43.
+// 11.49: the rest of the tick in which a course loads. The region ends at the load (GOG_RACE_LOAD, RACE_TEARDOWN), and the emulator went on
+// to the end of the tick: twelve racers and the first update of every object, 1.5 s for the first course of a session and 0.5 s for the
+// others (unicorn_ledger of 11.44 and 11.47). SpawnRacers opens the parts of the tick (load_ticks); they are the same translations as in
+// the ticks behind it. swrEvent_CallAllF0 is under way at the load and stays. Marker load-tick-emulated: as until 11.48.
+enum { LOAD_SPLINE = 0x47f6f0, LOAD_MESH = 0x432d30, LOAD_NORMALS = 0x409290, LOAD_MODEL = 0x448780, LOAD_SPRITE = 0x446fb0,
+    LOAD_TGA = 0x4114d0, LOAD_SCENE = 0x44de10, LOAD_FREE = 0x445aa0, LOAD_SETTINGS = 0x411950, LOAD_SPAWN = 0x4663e0,
+    LOAD_TICK_F1 = 0x450930, LOAD_TICK_F2 = 0x4509b0, LOAD_TICK_F3 = 0x450a30, LOAD_TICK_VIEWS = 0x429540, LOAD_TICKS = 2 };
 static const struct {
     uint32_t entry;
     uint8_t code[8];
     const char *name;
+    bool blocks;  // no whole translation of the function itself: it runs in blocks, the translated functions it calls run whole
+    bool tick;    // a part of every tick: only in the ticks behind a load that the emulator still runs (load_ticks)
 } load_sites[] = {
-    {LOAD_SPLINE, {0x81, 0xec, 0xf4, 0x01, 0x00, 0x00, 0xc7, 0x05}, "spline"},
-    {LOAD_MESH, {0xb8, 0x4c, 0x40, 0x02, 0x00, 0xe8, 0xf6, 0xdc}, "mesh"},
-    {LOAD_NORMALS, {0x83, 0xec, 0x08, 0x53, 0x8b, 0x5c, 0x24, 0x10}, "normals"},
+    {LOAD_SPLINE, {0x81, 0xec, 0xf4, 0x01, 0x00, 0x00, 0xc7, 0x05}, "spline", false, false},
+    {LOAD_MESH, {0xb8, 0x4c, 0x40, 0x02, 0x00, 0xe8, 0xf6, 0xdc}, "mesh", false, false},
+    {LOAD_NORMALS, {0x83, 0xec, 0x08, 0x53, 0x8b, 0x5c, 0x24, 0x10}, "normals", false, false},
+    {LOAD_MODEL, {0x83, 0xec, 0x14, 0x53, 0x55, 0x56, 0x57, 0x6a}, "model", false, false},
+    {LOAD_SPRITE, {0x8b, 0x44, 0x24, 0x04, 0x50, 0xe8, 0xe6, 0xfc}, "sprite", false, false},
+    {LOAD_TGA, {0x8b, 0x44, 0x24, 0x04, 0x83, 0xec, 0x20, 0x53}, "tga", false, false},
+    {LOAD_SCENE, {0x8b, 0x44, 0x24, 0x04, 0x53, 0xa3, 0x04, 0x7c}, "scene", false, false},
+    {LOAD_FREE, {0x8b, 0x44, 0x24, 0x04, 0x56, 0xa3, 0x14, 0xc6}, "free", false, false},
+    {LOAD_SETTINGS, {0x56, 0xe8, 0xfa, 0x0c, 0x00, 0x00, 0x6a, 0x00}, "settings", true, false},
+    {LOAD_SPAWN, {0x81, 0xec, 0xec, 0x01, 0x00, 0x00, 0x53, 0x55}, "spawn", false, false},
+    {LOAD_TICK_F1, {0x51, 0xa1, 0xc0, 0xfe, 0x4b, 0x00, 0x56, 0x89}, "tick1", false, true},
+    {LOAD_TICK_F2, {0x51, 0xa1, 0xc0, 0xfe, 0x4b, 0x00, 0x56, 0x89}, "tick2", false, true},
+    {LOAD_TICK_F3, {0x51, 0xa1, 0xc0, 0xfe, 0x4b, 0x00, 0x56, 0x89}, "tick3", false, true},
+    {LOAD_TICK_VIEWS, {0x81, 0xec, 0xc4, 0x00, 0x00, 0x00, 0xba, 0x20}, "views", false, true},
 };
 enum { LOAD_SITES = sizeof(load_sites) / sizeof(*load_sites) };
 static unsigned load_site, load_refused, load_emulated;
+// 11.49: ticks behind SpawnRacers whose parts may run as islands: the one that loads and, on the first course of a session, the next one
+// (the paths of the race begin with its picture). The first tick that runs as a region closes them.
+static unsigned load_ticks;
 // 10.31: native_block_reason of the calls that ran emulated. 15 Dec: 12 = eligible, but the translation did not start.
 static unsigned load_block_reasons[16];
 // 10.31: per site: disabled, another region running, (15 Dec) the island's own emulated call, translations off. Until 15 Dec the
 // second field also took the own call: the hook stops again at the entry when the fallback hands it to the emulator.
-static unsigned load_skips[3][4];
+static unsigned load_skips[LOAD_SITES][4];
 static unsigned load_stale;  // 15 Dec: islands entered while a fiber of an earlier region still waited (diagnostics)
 // 15 Dec: page tables of the translations rewritten in full / extended by new entries, and their time (all regions).
 static unsigned native_page_rebuilds, native_page_adds;
 static uint64_t native_page_us;
 static unsigned load_reported_load = ~0u;  // the load whose load_island line is out
 static bool load_region;  // set for the length of RACE_REGION_LOAD
+static bool first_menu_pending;  // 11.43: the menu loads, none of its pictures was presented yet (first_menu_picture)
 static struct {
     unsigned calls, blocks, bridges, emulated;
     uint64_t us, emulated_us;
@@ -1073,6 +1145,10 @@ static uint32_t guest_function_of(uint32_t pc)
     if (low && pc - guest_function_starts[low - 1] < 0x4000) return guest_function_starts[low - 1];
     return pc & ~UINT32_C(0xff);
 }
+uint32_t race_tick_guest_function(uint32_t pc)
+{
+    return guest_function_of(pc);
+}
 // Samples per region: translated code running, old block, neither (dispatcher,
 // hand-written C at its addresses, fiber switches).
 static unsigned region_phase[16][3];
@@ -1131,10 +1207,94 @@ static void core1_step_end(const uint32_t *before) { core1_step = *before; }
 #define CORE1_STEP(step) const uint32_t core1_step_before __attribute__((cleanup(core1_step_end))) = core1_step; \
     core1_step = (step)
 
+// 11.42 (markers load-sampled and menu-outside): the samples of core 1 since the previous picture, whole and in slices of 0.25 s, printed for pictures
+// over 0.7 s: a load, the way back from a race, a menu page, the start. Only the sampler thread writes. The game thread prints, then
+// asks for a new picture, and the sampler clears its tables with its next sample.
+enum { LOAD_KEYS = 1024, LOAD_SLICES = 160, LOAD_SLICE_US = 250000, LOAD_SLICE_KEYS = 6, LOAD_LAYERS = 10 };
+static bool load_profile_on;
+static atomic_uint load_profile_wanted;
+static struct {
+    unsigned picture, samples, missed;
+    uint64_t since;
+    RegionSample keys[LOAD_KEYS];
+    struct {
+        unsigned layers[LOAD_LAYERS];
+        RegionSample keys[LOAD_SLICE_KEYS];
+    } slices[LOAD_SLICES];
+} load_profile;
+
+static void load_profile_count(uint32_t key)
+{
+    const unsigned wanted = atomic_load_explicit(&load_profile_wanted, memory_order_acquire);
+    const uint64_t now = sceKernelGetSystemTimeWide();
+    if (wanted != load_profile.picture || !load_profile.since) {
+        memset(&load_profile, 0, sizeof(load_profile));
+        load_profile.picture = wanted;
+        load_profile.since = now;
+    }
+    key &= UINT32_C(0xf0ffffff);  // without the menu screen
+    region_sample_count(load_profile.keys, LOAD_KEYS, key, &load_profile.missed);
+    ++load_profile.samples;
+    const uint64_t at = (now - load_profile.since) / LOAD_SLICE_US;
+    const unsigned slice = at < LOAD_SLICES ? (unsigned)at : LOAD_SLICES - 1;
+    ++load_profile.slices[slice].layers[key >> 28 < LOAD_LAYERS ? key >> 28 : 0];
+    // The most frequent keys of the slice (space saving): a new one takes the place and the count of the rarest.
+    RegionSample *keys = load_profile.slices[slice].keys, *rarest = keys;
+    for (unsigned i = 0; i < LOAD_SLICE_KEYS; ++i) {
+        if (keys[i].key == key) {
+            ++keys[i].hits;
+            return;
+        }
+        if (keys[i].hits < rarest->hits) rarest = &keys[i];
+    }
+    rarest->key = key;
+    ++rarest->hits;
+}
+
+// tools/auswertung/bildprofil.py reads these lines.
+void race_tick_load_profile(bool print, int32_t screen, unsigned load)
+{
+    static uint64_t translate_us, flush_us;
+    static uint32_t translated, flushes;
+    if (!load_profile_on) return;
+    const UnicornVitaProfile jit = unicorn_vita_profile;
+    if (print && load_profile.samples) {
+        fprintf(report, "load_profile screen=%" PRId32 " race_load=%u us=%" PRIu64 " samples=%u missed=%u jit_blocks=%" PRIu32
+            " jit_us=%" PRIu64 " jit_flushes=%" PRIu32 " jit_flush_us=%" PRIu64 "\n", screen, load,
+            sceKernelGetSystemTimeWide() - load_profile.since, load_profile.samples, load_profile.missed, jit.translate.calls - translated,
+            jit.exact_translate_us - translate_us, jit.cache_flushes - flushes, jit.exact_flush_us - flush_us);
+        for (unsigned i = 0; i < LOAD_KEYS; ++i)
+            if (load_profile.keys[i].key)
+                fprintf(report, "load_profile_key key=%08" PRIx32 " hits=%u\n", load_profile.keys[i].key, load_profile.keys[i].hits);
+        for (unsigned i = 0; i < LOAD_SLICES; ++i) {
+            unsigned total = 0;
+            for (unsigned k = 0; k < LOAD_LAYERS; ++k) total += load_profile.slices[i].layers[k];
+            if (!total) continue;
+            fprintf(report, "load_profile_slice at=%u layers=", i);
+            for (unsigned k = 0; k < LOAD_LAYERS; ++k) fprintf(report, "%s%u", k ? "/" : "", load_profile.slices[i].layers[k]);
+            fputs(" keys=", report);
+            for (unsigned k = 0; k < LOAD_SLICE_KEYS; ++k)
+                if (load_profile.slices[i].keys[k].hits)
+                    fprintf(report, "%s%08" PRIx32 ":%u", k ? "," : "", load_profile.slices[i].keys[k].key,
+                        load_profile.slices[i].keys[k].hits);
+            fputc('\n', report);
+        }
+        fflush(report);
+    }
+    translate_us = jit.exact_translate_us;
+    flush_us = jit.exact_flush_us;
+    translated = jit.translate.calls;
+    flushes = jit.cache_flushes;
+    atomic_fetch_add_explicit(&load_profile_wanted, 1, memory_order_release);
+}
+
 static void core1_count(uint32_t key)
 {
-    region_sample_count(core1_samples, REGION_SAMPLE_BUCKETS, key, &core1_missed);
+    if (load_profile_on) load_profile_count(key);
+    else region_sample_count(core1_samples, REGION_SAMPLE_BUCKETS, key, &core1_missed);
 }
+
+static volatile uint32_t gap_where;  // 11.41: the address the gap runs (race_tick_gap_step)
 
 static void core1_note(uint32_t key, bool in_block, bool running)
 {
@@ -1153,6 +1313,7 @@ static void core1_note(uint32_t key, bool in_block, bool running)
     const uint32_t region = klass == REGION_CLASS_OUTSIDE && !menu_sampling ? 0 : key & UINT32_C(0x0f000000);
     const uint32_t phase = atomic_load_explicit(&outside_phase, memory_order_relaxed);
     const bool guest = phase == RACE_OUTSIDE_GUEST, host = phase == RACE_OUTSIDE_HOST;
+    const bool gap = phase == RACE_OUTSIDE_GAP;
     uint32_t detail = key & UINT32_C(0x00ffffff);
     if (klass != REGION_CLASS_OUTSIDE && detail == region_entry) detail = region_detail & UINT32_C(0x00ffffff);
     // SceThreadStatus: 1 running, 2 ready, 8 waiting.
@@ -1175,6 +1336,10 @@ static void core1_note(uint32_t key, bool in_block, bool running)
     } else if (guest) {
         layer = CORE1_UNICORN;
         detail = guest_function_of(__atomic_load_n(&unicorn_vita_guest_pc, __ATOMIC_RELAXED) & UINT32_C(0x007fffff));
+    } else if (gap) {
+        // 11.41: as inside a region. A translation counts for the code of the frame that called it.
+        layer = running ? CORE1_NATIVE : in_block ? CORE1_BLOCK : CORE1_HOOK;
+        detail = guest_function_of(gap_where & UINT32_C(0x007fffff));
     } else if (!host) {
         layer = CORE1_PLATFORM;
         detail = phase & UINT32_C(0x00ffffff);
@@ -1354,6 +1519,8 @@ static void start_tick_sampler(FILE *log)
     region_sampled = race_drive_region_sampled() || menu_sampling;
     // 09.40: marker menu-outside also details the time outside the regions in the race (with region-sampled).
     outside_detail = region_sampled && race_drive_menu_outside() && unicorn_vita_sample_guest_pc;
+    load_profile_on = outside_detail && race_drive_load_sampled();
+    if (load_profile_on) unicorn_vita_exact_jit = 1;
     if (region_sampled) fprintf(log, "menu_outside=%s\n", outside_detail ? "enabled" : race_drive_menu_outside() ? "no_guest_pc" : "off");
     if (!race_drive_boonta_tick_sampled() && !region_sampled) return;
     if (region_sampled) fputs("region_sampler=enabled\n", log);
@@ -1365,6 +1532,8 @@ static void start_tick_sampler(FILE *log)
         tick_sampler = -1;
     }
     fprintf(log, "tick_sampler_start=%d\n", status);
+    // The start of the game as well: without a key the sampler takes nothing before the first region.
+    if (load_profile_on) publish_region_value(region_sample_key(0, REGION_CLASS_OUTSIDE), 0, 0);
 }
 
 static void finish_tick_sampler(void)
@@ -1449,16 +1618,13 @@ static struct {
     uint32_t *flags;
     unsigned count;
 } hud_probe_sprites;
-static unsigned collision_child_checks, collision_child_calls, collision_child_skipped;
-enum { COLLISION_BRANCH_GROUP, COLLISION_BRANCH_MESH, COLLISION_BRANCH_KINDS };
-static struct { unsigned verified, calls; bool failed; } collision_branches[COLLISION_BRANCH_KINDS];
 typedef struct {
     uint64_t start, elapsed;
     unsigned count;
 } InitialTickCheck;
 
 static struct {
-    InitialTickCheck branch, children, box, spline;
+    InitialTickCheck spline;
     bool enabled;
 } initial_checks;
 
@@ -1475,8 +1641,6 @@ static void finish_initial_tick_check(InitialTickCheck *span)
     ++span->count;
 }
 
-static bool collision_child_failed, collision_box_failed;
-static unsigned collision_box_checks[2], collision_box_calls[2], collision_box_fallbacks;
 static unsigned pod_deform_verified, pod_deform_calls;
 static bool pod_normal_failed;
 static unsigned pod_normal_verified, pod_normal_calls;
@@ -1658,6 +1822,7 @@ static unsigned hud_completed;
 #endif
 #if VITA_GOG_RACE_LIST
 static unsigned lists_completed, list_packs, list_host_calls, list_pack_resumes;
+static uint64_t worker_host_calls;  // race_worker_host_call
 static bool list_pack_bridge, list_pack_stopped;
 #endif
 #if VITA_GOG_RACE_PLAY
@@ -1788,6 +1953,12 @@ static void *at(uint32_t address, size_t length)
     return resolve(address, length, true);
 }
 
+// Only for reading. A range from at() counts as written: its pages go over to CPU2 for the next picture (frame_image.c).
+static const void *look(uint32_t address, size_t length)
+{
+    return resolve(address, length, false);
+}
+
 #if VITA_GOG_RACE_PLAY
 // CPU2 while it builds a whole picture: its image of the changing memory, its own stack window, and the live memory for
 // everything that does not change in a race.
@@ -1884,7 +2055,7 @@ const void *race_tick_mapped_span(uint32_t address, size_t length, uint32_t *fir
     const void *mapped = race_tick_mapped_read(address, length);
     *first = address;
     *last = address + (uint32_t)length - 1;
-    if (!mapped || !length || race_view_memory_enabled || !frame_image_tracking || !scene_dispatch.image_job
+    if (!mapped || !length || race_view_memory_enabled || !frame_image_tracking || frame_image_tracing() || !scene_dispatch.image_job
         || arm_execution() != &view_execution || (flow_stack && contains(flow_stack, address, length)))
         return mapped;
     enum { DATA = FRAME_IMAGE_DATA_START, DATA_BYTES = FRAME_IMAGE_DATA_END - FRAME_IMAGE_DATA_START };
@@ -2003,7 +2174,7 @@ static const uint32_t scene_face_addresses[] = {
 static bool begin_scene_tail_arena(void)
 {
     enum { OPAQUE = 0x006930c8, ALPHA = 0x00af30d8, STREAM_CURSORS = 0x00deb0f0 };
-    const uint32_t *opaque = at(OPAQUE, 4), *alpha = at(ALPHA, 4), *cursors = at(STREAM_CURSORS, 24);
+    const uint32_t *opaque = look(OPAQUE, 4), *alpha = look(ALPHA, 4), *cursors = look(STREAM_CURSORS, 24);
     if (!opaque || !alpha || !cursors || !*opaque || *opaque > 1024 || *alpha > 1024) return false;
     const unsigned counts[] = {*opaque, *alpha};
     const unsigned strides[] = {12, 8, 16, 12, 8, 16};
@@ -2258,6 +2429,9 @@ void race_tick_write(uint32_t address, const void *in, size_t bytes)
 {
     RACE_READ_COUNT(RACE_COUNT_WRITE);
 #if VITA_GOG_RACE_PLAY
+    // 11.46: before anything notes the page (frame_image.c). The recording of a HUD sprite needs every write.
+    if (__builtin_expect(frame_image_tracking, false) && !recording_hud_sprite && !format_guard.active
+        && frame_image_same_value(address, in, bytes, scene_dispatch.image_job && arm_execution() == &view_execution)) return;
     if (!race_tick_scene_tail_check_store(address, bytes)) return;
     race_view_memory_access(address, bytes, true);
     if (recording_hud_sprite) hud_sprite_cache_write(address, bytes);
@@ -2392,6 +2566,45 @@ uc_err race_tick_map_draw_page(uc_engine *uc, uint32_t address, size_t bytes)
 }
 #endif
 
+#if VITA_GOG_NATIVE && VITA_GOG_RACE_PLAY
+// 11.50: a translation leaves already before a call whose return address is a special one (generator: NX_LEAVE), and the callee ran block
+// by block although it has a translation: in the race tick swrSpline_CollectNearbyPoints with 0.3 to 1.2 ms per picture. Now the loop
+// starts it, as CPU2 does since 09.80. The C of both addresses sees them as before: the call is here, the return comes back to the loop.
+// Only in the tick. Marker tick-callee-blocks: as until 11.49.
+static bool callee_blocks;
+static struct {
+    uint32_t address;
+    unsigned calls;
+} callee_starts[16];
+static unsigned callee_dropped;
+
+static bool callee_entry(uint32_t address)
+{
+    return native_tick_region && !callee_blocks && race_native_is_entry(address);
+}
+
+static void count_callee(uint32_t address)
+{
+    enum { PLACES = sizeof(callee_starts) / sizeof(*callee_starts) };
+    unsigned i = 0;
+    while (i < PLACES && callee_starts[i].calls && callee_starts[i].address != address) ++i;
+    if (i == PLACES) {
+        ++callee_dropped;
+        return;
+    }
+    callee_starts[i].address = address;
+    ++callee_starts[i].calls;
+}
+
+static void report_callees(void)
+{
+    fprintf(report, "tick_callees blocks=%u dropped=%u", callee_blocks, callee_dropped);
+    for (unsigned i = 0; i < sizeof(callee_starts) / sizeof(*callee_starts) && callee_starts[i].calls; ++i)
+        fprintf(report, " %06" PRIx32 "=%u", callee_starts[i].address, callee_starts[i].calls);
+    fputc('\n', report);
+}
+#endif
+
 void race_tick_close(void)
 {
 #if VITA_GOG_RACE_PLAY
@@ -2425,19 +2638,9 @@ void race_tick_close(void)
     if (scene_counters) scene_counter_close();
     finish_tick_sampler();
     if (race_drive_boonta_tick_profile() && !tick_cost_report_written) race_tick_cost_report();
-    if (race_drive_native_collision_tree()) {
-        fprintf(report, "tick_collision_children_summary calls=%u skipped=%u checked=%u failed=%u\n",
-            collision_child_calls, collision_child_skipped, collision_child_checks, collision_child_failed);
-        for (unsigned i = 0; i < COLLISION_BRANCH_KINDS; ++i)
-            fprintf(report, "tick_collision_branch_summary kind=%u calls=%u checked=%u failed=%u\n",
-                i, collision_branches[i].calls, collision_branches[i].verified, collision_branches[i].failed);
-    }
-    if (race_drive_native_collision_box()) {
-        fprintf(report, "tick_collision_box_summary accepted=%u rejected=%u checked_accept=%u"
-            " checked_reject=%u fallback=%u failed=%u\n",
-            collision_box_calls[0], collision_box_calls[1], collision_box_checks[0],
-            collision_box_checks[1], collision_box_fallbacks, collision_box_failed);
-    }
+#if VITA_GOG_NATIVE
+    report_callees();
+#endif
     if (race_drive_boonta_native_connection()) {
         fprintf(report, "tick_connection_summary normal=%u checked=%u failed=%u templates=%u"
             " template_checks=%u template_failed=%u\n", pod_normal_calls, pod_normal_verified, pod_normal_failed,
@@ -2504,6 +2707,7 @@ void race_tick_close(void)
 #if VITA_GOG_NATIVE
     native_page_count = ~0u;  // the next translation rebuilds the page tables (native_pages extends them otherwise)
     native_page_draw = NULL;
+    surface_memory_count = method_page_count = 0;
 #endif
 }
 
@@ -2778,18 +2982,50 @@ static void record_bridge(RaceRegion region, uint32_t pc, uint64_t elapsed)
     }
 }
 
+// 11.39: control bits of the float unit (FZ 0x01000000, DN 0x02000000, rounding 0x00c00000) of the threads that run translated game
+// code. The comparison of x86 and ARM on the Mac runs both variants and has to know which one the Vita uses.
+static uint32_t scene_worker_fpscr = UINT32_MAX;
+
+static inline uint32_t fpscr_control(void)
+{
+    uint32_t value;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(value));
+    return value & UINT32_C(0x07ff0000);
+}
+
+// Until 11.43 the bridges of the load islands and of the occlusion test stood as "tick" in the protocol.
+const char *race_tick_region_name(unsigned region)
+{
+    static const char *const names[] = {[RACE_REGION_NONE] = "none", [RACE_REGION_TICK] = "tick", [RACE_REGION_SCENE] = "scene",
+        [RACE_REGION_HUD] = "hud", [RACE_REGION_LIST] = "list", [RACE_REGION_MENU_ANIMATION] = "animation",
+        [RACE_REGION_MENU_PRELUDE] = "menu_prelude", [RACE_REGION_MENU_TREE] = "menu_tree",
+        [RACE_REGION_HUD_OCCLUSION] = "occlusion", [RACE_REGION_OUTER_OPAQUE] = "outer_opaque",
+        [RACE_REGION_OUTER_ALPHA] = "outer_alpha", [RACE_REGION_LOAD] = "load"};
+    return region < sizeof(names) / sizeof(*names) && names[region] ? names[region] : "?";
+}
+
+#if VITA_GOG_RACE_PLAY
+static RaceRegion region_now;  // of the game thread, for the ledger of the emulator (unicorn_ledger.c)
+unsigned race_tick_region_now(void)
+{
+    return region_now;
+}
+#endif
+
 static void report_bridges(void)
 {
+#if VITA_GOG_RACE_PLAY
+    fprintf(report, "race_fpscr game=%08" PRIx32 " cpu2=%08" PRIx32 "\n", fpscr_control(), scene_worker_fpscr);
+    if (menu_host_calls[RACE_MENU_HOST_FILE_READ] + menu_host_calls[RACE_MENU_HOST_DRAW])
+        fprintf(report, "race_tick_menu_host reads=%u heap=%u files=%u draw=%u surface_slabs=%u\n", menu_host_calls[RACE_MENU_HOST_FILE_READ],
+            menu_host_calls[RACE_MENU_HOST_HEAP], menu_host_calls[RACE_MENU_HOST_FILE], menu_host_calls[RACE_MENU_HOST_DRAW],
+            surface_memory_count);
+#endif
     for (unsigned i = 0; i < BRIDGE_SITES; ++i) {
         const BridgeSite *site = &bridge_sites[i];
         if (site->calls) {
             fprintf(report, "race_tick_bridge_site pc=%08" PRIx32 " calls=%u div_arm_window=%u elapsed_us=%" PRIu64
-                " region=%s\n", site->pc, site->calls, site->native_interval_calls, site->elapsed,
-                site->region == RACE_REGION_LIST ? "list" : site->region == RACE_REGION_HUD ? "hud"
-                    : site->region == RACE_REGION_SCENE ? "scene"
-                    : site->region == RACE_REGION_MENU_ANIMATION ? "animation"
-                    : site->region == RACE_REGION_MENU_PRELUDE ? "menu_prelude"
-                    : site->region == RACE_REGION_MENU_TREE ? "menu_tree" : "tick");
+                " region=%s\n", site->pc, site->calls, site->native_interval_calls, site->elapsed, race_tick_region_name(site->region));
         }
     }
 }
@@ -2927,6 +3163,19 @@ static bool menu_input_active(void)
     return (pad.buttons & 0xffffu) || lx * lx + ly * ly > 40 * 40 || rx * rx + ry * ry > 40 * 40;
 }
 
+bool race_tick_menu_host_allowed(void)
+{
+    return !direct_host_off && !menu_host_emulated;
+}
+
+// 11.37: regions of a menu (or a load) in which the game thread calls DirectDraw without the emulator (race_tick_direct_menu_host).
+static bool menu_host_region(RaceRegion region)
+{
+    if (region == RACE_REGION_LOAD) return true;
+    return (!armed || menu_race) && (region == RACE_REGION_TICK || region == RACE_REGION_MENU_PRELUDE
+        || region == RACE_REGION_HUD || region == RACE_REGION_LIST);
+}
+
 // Menu paths that draw models natively (vehicle preview, planet hologram) keep the menu on CPU1: same conditions as
 // set_retained_model_frame with the menu paths.
 static bool menu_native_models(int32_t screen)
@@ -3026,6 +3275,7 @@ static void report_menu_image(void)
 void race_tick_present(bool driving, unsigned frame)
 {
 #if VITA_GOG_RACE_PLAY
+    unicorn_ledger_picture(driving);
 #if RACE_READ_COUNTS
     // 11.33 diagnostic build: the counts so far, every 128 presented frames (kern1-zuordnung.py takes the differences).
     static unsigned presented;
@@ -3041,7 +3291,7 @@ void race_tick_present(bool driving, unsigned frame)
     }
 #endif
     // 11.33: a menu session ends without a race (Racer is closed from outside): the Kern 1 table every 15 s.
-    if (menu_sampling && outside_detail && core1_open && !region_sampling_done) {
+    if (menu_sampling && outside_detail && core1_open && !region_sampling_done && !load_profile_on) {
         const uint64_t now = sceKernelGetSystemTimeWide();
         if (now - core1_dumped_us > 15000000) {
             core1_dumped_us = now;
@@ -3207,6 +3457,8 @@ void race_tick_present(bool driving, unsigned frame)
 #if VITA_GOG_RACE_PLAY
 void race_tick_hangar_suspend(void)
 {
+    unicorn_ledger_load();
+    first_menu_pending = race_drive_first_menu();
     hangar_native = false;
     hangar_tick = false;
     face_pack_hangar(false, false);
@@ -3225,6 +3477,20 @@ static struct {
     uint64_t us;
 } menu_direct_sums[2];
 
+// 11.43: the blocks the emulator translated since its code cache (16 MB) was empty; an upper bound if it was emptied in between. A race
+// adds a few hundred, a load 4000 to 7000, a session of start, race and way back about 17000. From the limit on a transition empties the
+// cache as until 11.42, so that it does not fill up in the middle of a race (jit_full in the protocol counts that).
+enum { CODE_CACHE_BLOCKS = 18000 };
+static struct {
+    uint32_t base, last, flushes;
+} code_cache;
+
+static uint32_t code_cache_blocks(void)
+{
+    return unicorn_vita_profile.translate.calls
+        - (unicorn_vita_profile.cache_flushes != code_cache.flushes ? code_cache.last : code_cache.base);
+}
+
 // at=load: the first picture of a load; at=menu (15 Dec): a menu picture after islands ran, e.g. a page change or the way back.
 static void report_islands(unsigned load, const char *at, int32_t screen)
 {
@@ -3234,6 +3500,7 @@ static void report_islands(unsigned load, const char *at, int32_t screen)
     uint32_t hash = UINT32_C(2166136261);
     if (uc_mem_read(guest, SPLINE_TABLES, tables, sizeof(tables)) == UC_ERR_OK)
         for (unsigned i = 0; i < sizeof(tables); ++i) hash = (hash ^ tables[i]) * UINT32_C(16777619);
+    load_paths_report();
     fprintf(report, "load_island load=%u at=%s screen=%" PRId32, load, at, screen);
     for (unsigned i = 0; i < LOAD_SITES; ++i) {
         const char *const name = load_sites[i].name;
@@ -3242,13 +3509,15 @@ static void report_islands(unsigned load, const char *at, int32_t screen)
     }
     fprintf(report, " refused=%u emulated=%u spline_hash=%08" PRIx32 " block_reasons=", load_refused, load_emulated, hash);
     for (unsigned i = 0; i < 16; ++i) if (load_block_reasons[i]) fprintf(report, "%u:%u,", i, load_block_reasons[i]);
-    fprintf(report, " skips=%u/%u/%u/%u,%u/%u/%u/%u,%u/%u/%u/%u", load_skips[0][0], load_skips[0][1], load_skips[0][2], load_skips[0][3],
-        load_skips[1][0], load_skips[1][1], load_skips[1][2], load_skips[1][3], load_skips[2][0], load_skips[2][1], load_skips[2][2],
-        load_skips[2][3]);
-    // 15 Dec: emulated calls and their time per island (spline/mesh/normals), stale fibers, page tables rebuilt/extended.
-    fprintf(report, " site_emulated=%u/%u/%u site_emulated_us=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " stale=%u page_tables=%u/%u"
-        " page_us=%" PRIu64 "\n", load_sums[0].emulated, load_sums[1].emulated, load_sums[2].emulated, load_sums[0].emulated_us,
-        load_sums[1].emulated_us, load_sums[2].emulated_us, load_stale, native_page_rebuilds, native_page_adds, native_page_us);
+    // Per island in the order of load_sites; 15 Dec: emulated calls and their time, stale fibers, page tables rebuilt/extended.
+    for (unsigned i = 0; i < LOAD_SITES; ++i)
+        fprintf(report, "%s%u/%u/%u/%u", i ? "," : " skips=", load_skips[i][0], load_skips[i][1], load_skips[i][2], load_skips[i][3]);
+    for (unsigned i = 0; i < LOAD_SITES; ++i) fprintf(report, "%s%u", i ? "/" : " site_emulated=", load_sums[i].emulated);
+    for (unsigned i = 0; i < LOAD_SITES; ++i) fprintf(report, "%s%" PRIu64, i ? "/" : " site_emulated_us=", load_sums[i].emulated_us);
+    // 11.45: x86 blocks in the code cache of the emulator now and the number at which the next race transition empties it.
+    fprintf(report, " stale=%u page_tables=%u/%u page_us=%" PRIu64 " jit_blocks=%" PRIu32 "/%u jit_flushes=%" PRIu32 "\n", load_stale,
+        native_page_rebuilds, native_page_adds, native_page_us, code_cache_blocks(), (unsigned)CODE_CACHE_BLOCKS,
+        unicorn_vita_profile.cache_flushes);
     memset(load_skips, 0, sizeof(load_skips));
     memset(load_block_reasons, 0, sizeof(load_block_reasons));
     memset(load_sums, 0, sizeof(load_sums));
@@ -3283,6 +3552,7 @@ static void report_menu_direct(void)
 
 bool race_tick_hangar_present(int32_t screen, bool race)
 {
+    first_menu_pending = false;
     enum { SPLASH = 1, MAIN_MENU = 3, SELECT_VEHICLE = 9, SELECT_PLANET = 12,
         SELECT_TRACK = 13, SELECT_VEHICLE_INTRO = 18 };
     // 15 Dec: islands outside a load (a menu page change, the way back after a race) come with the next menu picture.
@@ -3442,8 +3712,12 @@ bool race_tick_hangar_present(int32_t screen, bool race)
 #if VITA_GOG_RACE_PLAY
 static bool hud_occlusion_entry(uc_engine *uc)
 {
+#if VITA_GOG_FRAME_GAP
+    if (frame_gap_running()) return false;  // 11.41: the gap runs the test itself
+#endif
     if (!armed || menu_race || !race_tick_flow_fast || arm_execution()->running || !race_drive_boonta_live_enabled()) return false;
-    if (!hud_occlusion_arm) {
+    // 11.41: on every course; until 11.40 (now marker race-occlusion-off) only on Boonta Training or with race-occlusion-arm.
+    if (hud_occlusion_off && !hud_occlusion_arm) {
         uint32_t venue[2];
         if (uc_mem_read(uc, BOONTA_PLANET, venue, sizeof(venue)) != UC_ERR_OK || venue[0] || venue[1]) return false;
     }
@@ -3480,6 +3754,20 @@ static void stop_for_scene_outer_list(uc_engine *uc, uint64_t pc, uint32_t size,
 }
 #endif
 
+#if VITA_GOG_RACE_PLAY
+// 11.43: the first menu picture after a load (the start, the way back after a race). The paths of the menu went on with the first
+// presented picture; until then the emulator drew the scene and ran one more tick, 1.7 s on the way back and 2.7 s at the start, most of
+// it for translating code that runs once. No check needs this picture as its reference. So the first viewport call of the menu counts
+// as a presented picture. Marker first-menu-emulated: as until 11.42.
+static void first_menu_picture(uc_engine *uc)
+{
+    const int32_t screen = race_drive_first_menu_screen(uc);
+    if (screen <= 0) return;
+    race_tick_hangar_present(screen, false);
+    fprintf(report, "first_menu_picture screen=%" PRId32 " load=%u native=%u\n", screen, race_drive_load_count(), hangar_native);
+}
+#endif
+
 static void stop_for_tick(uc_engine *uc, uint64_t address, uint32_t size, void *user)
 {
     (void)size;
@@ -3499,6 +3787,8 @@ static void stop_for_tick(uc_engine *uc, uint64_t address, uint32_t size, void *
     activate |= prerelease;
 #endif
 #if VITA_GOG_RACE_PLAY
+    if (region == RACE_REGION_HUD) race_tick_handoff_mark(HANDOFF_HUD);
+    if (region == RACE_REGION_HUD && first_menu_pending && !armed && !disabled && !arm_execution()->running) first_menu_picture(uc);
     if (region == RACE_REGION_HUD_OCCLUSION) activate = !disabled && hud_occlusion_entry(uc);
     activate |= hangar_native && (region == RACE_REGION_HUD
         || (race_drive_menu_renderer() && (region == RACE_REGION_MENU_ANIMATION || region == RACE_REGION_LIST)));
@@ -3547,14 +3837,20 @@ static void stop_for_load(uc_engine *uc, uint64_t address, uint32_t size, void *
 {
     (void)size;
     (void)user;
-    // The shadow check runs the old path as well, the spline rays would exceed its block limit there.
+    unsigned site = 0;
+    while (load_sites[site].entry != address) ++site;
+    if (load_sites[site].tick) {
+        if (!load_ticks) return;
+        if (address == LOAD_TICK_VIEWS) --load_ticks;  // the last part of a tick
+    }
+    // The shadow check runs the old path as well: the spline rays and the model loader would exceed its block limit there, and reading
+    // a file twice moves its position. Only the meshes and their normals run in it.
     if (disabled || arm_execution()->running
-        || (race_native_mode == RACE_NATIVE_SHADOW ? address == LOAD_SPLINE : !race_native_frame_on)) {
+        || (race_native_mode == RACE_NATIVE_SHADOW ? address != LOAD_MESH && address != LOAD_NORMALS : !race_native_frame_on)) {
         // 10.31: which of these kept the island emulated (10.30: spline and mesh never stopped on the Vita).
         // 15 Dec: the island's own region at its own entry is the emulated call of that island, not another region.
         const bool own = load_region && load_sites[load_site].entry == address;
-        ++load_skips[address == LOAD_SPLINE ? 0 : address == LOAD_MESH ? 1 : 2]
-            [disabled ? 0 : !arm_execution()->running ? 3 : own ? 2 : 1];
+        ++load_skips[site][disabled ? 0 : !arm_execution()->running ? 3 : own ? 2 : 1];
         return;
     }
     uint16_t control;
@@ -3565,14 +3861,21 @@ static void stop_for_load(uc_engine *uc, uint64_t address, uint32_t size, void *
         return;
     }
     if (uc_emu_stop(uc) != UC_ERR_OK) return;
-    load_site = 0;
-    while (load_sites[load_site].entry != address) ++load_site;
+    load_site = site;
+    if (address == LOAD_SPAWN) load_ticks = LOAD_TICKS;
     arm_execution()->pending = RACE_REGION_LOAD;
 }
 
 static bool install_load_islands(uc_engine *uc)
 {
+    load_paths_start(report);
     for (unsigned i = 0; i < LOAD_SITES; ++i) {
+        if ((load_sites[i].entry == LOAD_MODEL || load_sites[i].entry == LOAD_SPRITE) && !race_drive_load_models()) continue;
+        if (load_sites[i].entry == LOAD_TGA && !race_drive_load_tga()) continue;
+        if (load_sites[i].entry == LOAD_SCENE && !race_drive_load_scene()) continue;
+        if (load_sites[i].entry == LOAD_FREE && !race_drive_load_free()) continue;
+        if (load_sites[i].entry == LOAD_SETTINGS && !race_drive_load_settings()) continue;
+        if ((load_sites[i].entry == LOAD_SPAWN || load_sites[i].tick) && !race_drive_load_tick()) continue;
         uint8_t code[sizeof(load_sites[i].code)];
         uc_hook hook;
         if (uc_mem_read(uc, load_sites[i].entry, code, sizeof(code)) != UC_ERR_OK || memcmp(code, load_sites[i].code, sizeof(code))
@@ -3654,7 +3957,8 @@ bool race_tick_install(uc_engine *uc, FILE *log)
 #if VITA_GOG_WORLD_CULL
     world_renderer_count_old_reasons(scene_counters);
 #endif
-    if (hud_occlusion_arm) fputs("hud_occlusion_path=arm\n", log);
+    hud_occlusion_off = sceIoRemove("ux0:/data/SW_RACER/race-occlusion-off.txt") >= 0;
+    fprintf(log, "hud_occlusion_path=%s\n", hud_occlusion_off && !hud_occlusion_arm ? "boonta" : "all");
     audit_hud_output = gog_headless_benchmark && gog_isolated_saves
         && sceIoRemove("ux0:/data/SW_RACER/race-hud-output-audit.txt") >= 0;
     omit_hud_output = audit_hud_output && sceIoRemove("ux0:/data/SW_RACER/race-hud-output-off.txt") >= 0;
@@ -3689,6 +3993,9 @@ bool race_tick_install(uc_engine *uc, FILE *log)
     race_native_start(log, cached_hud_spline ? HUD_SPLINE_SAMPLE : 0);
 #else
     race_native_start(log, 0);
+#endif
+#if VITA_GOG_RACE_PLAY
+    callee_blocks = sceIoRemove("ux0:/data/SW_RACER/tick-callee-blocks.txt") >= 0;
 #endif
 #endif
     if (gog_headless_benchmark) {
@@ -3791,6 +4098,10 @@ bool race_tick_install(uc_engine *uc, FILE *log)
         scene_dispatch.image_disabled = !frame_image_open(log);
         image_check_requested = sceIoRemove("ux0:/data/SW_RACER/scene-parallel-check.txt") >= 0;
         worker_direct_off = sceIoRemove("ux0:/data/SW_RACER/scene-parallel-dispatch.txt") >= 0;  // scene tree through the dispatcher
+        worker_draw_off = sceIoRemove("ux0:/data/SW_RACER/worker-draw-dispatch.txt") >= 0;
+        worker_colors_off = sceIoRemove("ux0:/data/SW_RACER/worker-colors-old.txt") >= 0;
+        worker_light_off = sceIoRemove("ux0:/data/SW_RACER/worker-light-old.txt") >= 0;
+        node_counters = sceIoRemove("ux0:/data/SW_RACER/scene-node-counters.txt") >= 0;
         image_pace.early = sceIoRemove("ux0:/data/SW_RACER/scene-parallel-early.txt") >= 0;  // comparison without the late start
         // The picture is either whole on CPU2 or whole on CPU1: no handoff at the HUD.
         scene_dispatch.hud_requested = scene_dispatch.native_hud_map = scene_dispatch.native_hud_text = false;
@@ -4185,376 +4496,6 @@ static void verify_pod_deform_copy(CPU *cpu, PodDeformCheck *check)
     }
 }
 
-enum {
-    COLLISION_BRANCH_ENTRY = 0x00444bf0, COLLISION_BRANCH_MESH_ENTRY = 0x00444910,
-    COLLISION_BRANCH_MESH_RETURN = 0x00444c1b, COLLISION_BRANCH_COUNT_RETURN = 0x00444c92,
-    COLLISION_BRANCH_STACK = 0x50, COLLISION_BRANCH_CHECKS = 128,
-    COLLISION_CHILDREN = 0x00444c9d, COLLISION_CHILD_MATCH = 0x00444cd4, COLLISION_CHILD_END = 0x00444cec,
-    COLLISION_BOX_ENTRY = 0x0044495a, COLLISION_BOX_ACCEPT = 0x00444ab3, COLLISION_BOX_REJECT = 0x00444bda,
-    COLLISION_BOX_CHECKS = 64,
-    COLLISION_CHILD_ALL = 0x0050c5dc, COLLISION_CHILD_ANY = 0x004c177c, COLLISION_CHILD_CHECKS = 256,
-};
-
-typedef struct {
-    CPU expected;
-    uint32_t stack_words[3];
-    bool pending, stack_written;
-} CollisionChildCheck;
-
-typedef struct {
-    CPU expected;
-    uint32_t words[8], address, previous_depth;
-    unsigned kind, size;
-    bool pending;
-} CollisionBranchCheck;
-
-enum {
-    COLLISION_RAY_ORIGIN = 0x00e98e40, COLLISION_RAY_DIRECTION = 0x00e98e4c,
-    COLLISION_RAY_MAX = 0x00e98260, COLLISION_RAY_MIN = 0x00e98270,
-    COLLISION_RAY_ZERO = 0x004aca50,
-};
-
-typedef struct {
-    CPU expected;
-    uint32_t call[5], endpoint[3], maximum[3], minimum[3];
-    bool pending;
-} CollisionBoxCheck;
-
-static uint32_t collision_float_word(float value)
-{
-    uint32_t word;
-    memcpy(&word, &value, sizeof(word));
-    return word;
-}
-
-static bool collision_normal_or_zero(float value)
-{
-    uint32_t word = collision_float_word(value) & UINT32_C(0x7fffffff);
-    return !word || (word >= UINT32_C(0x00800000) && word < UINT32_C(0x7f800000));
-}
-
-static bool run_collision_box(CPU *cpu, CollisionBoxCheck *check)
-{
-    if (collision_box_failed || check->pending) return false;
-    if (cpu->fpu_valid || cpu->fpu_top || (arm_execution()->x87_control & 0x0c00)
-        || cpu->edi || cpu->esp < 20 || cpu->esp > UINT32_MAX - 28
-        || !cpu->ebp || cpu->ebp > UINT32_MAX - 52) {
-        ++collision_box_fallbacks;
-        return false;
-    }
-    const float *ray = race_tick_mapped_read(COLLISION_RAY_ORIGIN, 7 * sizeof(*ray));
-    const float *bounds = race_tick_mapped_read(cpu->ebp + 0x1c, 6 * sizeof(*bounds));
-    const float *zero = race_tick_mapped_read(COLLISION_RAY_ZERO, sizeof(*zero));
-    void *call = race_tick_mapped_stack(cpu->esp - 20, sizeof(check->call));
-    void *endpoint = race_tick_mapped_stack(cpu->esp + 16, sizeof(check->endpoint));
-    void *maximum = race_tick_mapped_write(COLLISION_RAY_MAX, sizeof(check->maximum));
-    void *minimum = race_tick_mapped_write(COLLISION_RAY_MIN, sizeof(check->minimum));
-    if (!ray || !bounds || !zero || !call || !endpoint || !maximum || !minimum
-        || ranges_overlap(cpu->ebp + 0x1c, 24, cpu->esp - 20, 48)
-        || ranges_overlap(cpu->ebp + 0x1c, 24, COLLISION_RAY_MAX, 28)
-        || !collision_normal_or_zero(ray[6]) || !collision_normal_or_zero(*zero)) {
-        ++collision_box_fallbacks;
-        return false;
-    }
-
-    float ends[3], high[3], low[3];
-    for (unsigned axis = 0; axis < 3; ++axis) {
-        if (!collision_normal_or_zero(ray[axis]) || !collision_normal_or_zero(ray[axis + 3])
-            || !collision_normal_or_zero(bounds[axis]) || !collision_normal_or_zero(bounds[axis + 3])) {
-            ++collision_box_fallbacks;
-            return false;
-        }
-        // Two separate operations, matching the generated x87 vector helper.
-        const volatile double product = (double)ray[axis + 3] * ray[6];
-        ends[axis] = (float)(product + ray[axis]);
-        if (!collision_normal_or_zero(ends[axis])) {
-            ++collision_box_fallbacks;
-            return false;
-        }
-        const bool negative = ray[axis + 3] < *zero;
-        high[axis] = negative ? ray[axis] : ends[axis];
-        low[axis] = negative ? ends[axis] : ray[axis];
-    }
-
-    // Only the final x87 comparison is live. The upper half of EAX and
-    // all of EDX still reflect the original endpoint helper and box stores.
-    uint32_t eax = COLLISION_RAY_DIRECTION, edx = cpu->esp + 16;
-    if (ray[3] < *zero) edx = collision_float_word(ends[0]);
-    else eax = collision_float_word(ray[0]);
-    if (ray[4] < *zero) {
-        edx = collision_float_word(ray[1]);
-        eax = collision_float_word(ends[1]);
-    } else {
-        edx = collision_float_word(ends[1]);
-    }
-    if (ray[5] < *zero) eax = collision_float_word(ray[2]);
-    else {
-        edx = collision_float_word(ray[2]);
-        eax = collision_float_word(ends[2]);
-    }
-
-    double lhs = 0, rhs = 0;
-    unsigned test_mask = 0;
-    bool reject = false;
-    for (unsigned axis = 0; axis < 3; ++axis) {
-        lhs = high[axis];
-        rhs = bounds[axis];
-        test_mask = 1;
-        if (lhs < rhs) {
-            reject = true;
-            break;
-        }
-        lhs = low[axis];
-        rhs = bounds[axis + 3];
-        test_mask = 0x41;
-        if (lhs > rhs) {
-            reject = true;
-            break;
-        }
-    }
-
-    const uint32_t call_words[] = {0x00444975, cpu->esp + 16, COLLISION_RAY_ORIGIN,
-        collision_float_word(ray[6]), COLLISION_RAY_DIRECTION};
-    const bool verify = collision_box_checks[reject] < COLLISION_BOX_CHECKS;
-    CPU *next = cpu;
-    if (verify) {
-        start_initial_tick_check(&initial_checks.box);
-        check->expected = *cpu;
-        check->pending = true;
-        next = &check->expected;
-        call = check->call;
-        endpoint = check->endpoint;
-        maximum = check->maximum;
-        minimum = check->minimum;
-    }
-    memcpy(call, call_words, sizeof(call_words));
-    memcpy(endpoint, ends, sizeof(ends));
-    memcpy(maximum, high, sizeof(high));
-    memcpy(minimum, low, sizeof(low));
-    fcompare(next, lhs, rhs);
-    next->st[7] = lhs;
-    next->eax = (eax & UINT32_C(0xffff0000)) | race_tick_status(next);
-    next->ecx = cpu->ebp + 0x1c;
-    next->edx = edx;
-    flags_logicz(next, (next->eax >> 8) & test_mask, 1);
-    next->eip = reject ? COLLISION_BOX_REJECT : COLLISION_BOX_ACCEPT;
-    if (verify) return false;
-    ++collision_box_calls[reject];
-    return true;
-}
-
-static void verify_collision_box(CPU *cpu, CollisionBoxCheck *check)
-{
-    if (!check->pending || (cpu->eip != COLLISION_BOX_ACCEPT && cpu->eip != COLLISION_BOX_REJECT)) return;
-    CPU *expected = &check->expected;
-    if (cpu->esp != expected->esp) return;
-    check->pending = false;
-    const void *call = race_tick_mapped_stack(cpu->esp - 20, sizeof(check->call));
-    const void *endpoint = race_tick_mapped_stack(cpu->esp + 16, sizeof(check->endpoint));
-    const void *maximum = race_tick_mapped_read(COLLISION_RAY_MAX, sizeof(check->maximum));
-    const void *minimum = race_tick_mapped_read(COLLISION_RAY_MIN, sizeof(check->minimum));
-    const bool memory = call && endpoint && maximum && minimum
-        && !memcmp(call, check->call, sizeof(check->call))
-        && !memcmp(endpoint, check->endpoint, sizeof(check->endpoint))
-        && !memcmp(maximum, check->maximum, sizeof(check->maximum))
-        && !memcmp(minimum, check->minimum, sizeof(check->minimum));
-    const bool registers = cpu->eip == expected->eip && cpu->eax == expected->eax
-        && cpu->ecx == expected->ecx && cpu->edx == expected->edx && cpu->ebx == expected->ebx
-        && cpu->ebp == expected->ebp && cpu->esi == expected->esi && cpu->edi == expected->edi
-        && !((eflags_pack(cpu) ^ eflags_pack(expected)) & FLAGS);
-    const bool fpu = !cpu->fpu_top && !cpu->fpu_valid && cpu->fpu_sw == expected->fpu_sw
-        && !memcmp(cpu->st, expected->st, sizeof(cpu->st));
-    const bool reject = cpu->eip == COLLISION_BOX_REJECT;
-    finish_initial_tick_check(&initial_checks.box);
-    collision_box_failed = !memory || !registers || !fpu;
-    if (collision_box_failed || ++collision_box_checks[reject] == COLLISION_BOX_CHECKS) {
-        fprintf(report, "tick_collision_box_verify=%s reject=%u checks=%u memory=%u registers=%u fpu=%u"
-            " actual_pc=%08" PRIx32 " expected_pc=%08" PRIx32 " eax=%08" PRIx32 "/%08" PRIx32 "\n",
-            collision_box_failed ? "FAIL" : "PASS", reject, collision_box_checks[reject], memory, registers,
-            fpu, cpu->eip, expected->eip, cpu->eax, expected->eax);
-    }
-}
-
-static bool run_collision_branch(CPU *cpu, CollisionBranchCheck *check)
-{
-    if (check->pending || cpu->esp < COLLISION_BRANCH_STACK + 16 || cpu->esp > UINT32_MAX - 16
-        || arm_execution()->call_depth >= CALL_DEPTH || (cpu->esp & 3)) return false;
-    const uint32_t *args = race_tick_mapped_stack(cpu->esp, 4 * sizeof(*args));
-    if (!args || !args[1] || args[1] > UINT32_MAX - 7 * sizeof(*args) || (args[1] & 3)) return false;
-    if (ranges_overlap(args[1], 7 * sizeof(uint32_t), cpu->esp - COLLISION_BRANCH_STACK - 16,
-            COLLISION_BRANCH_STACK + 32)) return false;
-    const uint32_t *node = race_tick_mapped_read(args[1], 7 * sizeof(*node));
-    if (!node) return false;
-    const uint32_t type = node[0], count = node[5];
-    const unsigned kind = type == 0x3064 ? COLLISION_BRANCH_MESH : COLLISION_BRANCH_GROUP;
-    if (collision_branches[kind].failed
-        || (kind == COLLISION_BRANCH_GROUP && ((type & 0xc000) != 0x4000 || !count || count > 512))) return false;
-    if (initial_tick_preflight && collision_branches[kind].verified >= COLLISION_BRANCH_CHECKS) return false;
-
-    const unsigned word_count = kind == COLLISION_BRANCH_MESH ? 8 : 6;
-    const unsigned size = word_count * sizeof(uint32_t);
-    const uint32_t address = cpu->esp - (COLLISION_BRANCH_STACK + size - 16);
-    uint32_t *frame = race_tick_mapped_stack(address, size);
-    uint32_t *group_type = kind == COLLISION_BRANCH_GROUP
-        ? race_tick_mapped_stack(cpu->esp + 4, sizeof(*group_type)) : NULL;
-    if (!frame || (kind == COLLISION_BRANCH_GROUP && !group_type)) return false;
-
-    const bool verify = collision_branches[kind].verified < COLLISION_BRANCH_CHECKS;
-    CPU *next = cpu;
-    uint32_t *words = frame;
-    if (verify) {
-        start_initial_tick_check(&initial_checks.branch);
-        check->expected = *cpu;
-        check->previous_depth = arm_execution()->call_depth;
-        check->address = address;
-        check->size = size;
-        check->kind = kind;
-        check->pending = true;
-        next = &check->expected;
-        words = check->words;
-    }
-    words[word_count - 4] = cpu->edi;
-    words[word_count - 3] = cpu->esi;
-    words[word_count - 2] = cpu->ebp;
-    words[word_count - 1] = cpu->ebx;
-    next->esp -= COLLISION_BRANCH_STACK;
-    next->ebx = args[1];
-    if (kind == COLLISION_BRANCH_MESH) {
-        next->esp = address;
-        next->eip = COLLISION_BRANCH_MESH_ENTRY;
-        next->eax = args[3];
-        next->ecx = args[2];
-        flags_sub(next, type, 0x3064, 4);
-        words[0] = COLLISION_BRANCH_MESH_RETURN;
-        words[1] = args[1];
-        words[2] = args[2];
-        words[3] = args[3];
-    } else {
-        next->eip = COLLISION_CHILDREN;
-        next->eax = next->ebp = count;
-        next->esi = next->edi = 0;
-        flags_add(next, next->esp - 4, 4, 4);
-        flags_logicz(next, count, 4);
-        words[0] = COLLISION_BRANCH_COUNT_RETURN;
-        words[1] = args[1];
-    }
-    if (verify) return false;
-    if (group_type) *group_type = 0;
-    if (kind == COLLISION_BRANCH_MESH) race_tick_call(cpu, COLLISION_BRANCH_MESH_ENTRY);
-    ++collision_branches[kind].calls;
-    return true;
-}
-
-static void verify_collision_branch(CPU *cpu, CollisionBranchCheck *check)
-{
-    if (!check->pending || (cpu->eip != COLLISION_CHILDREN && cpu->eip != COLLISION_BRANCH_MESH_ENTRY)) return;
-    CPU *expected = &check->expected;
-    const unsigned kind = check->kind;
-    const unsigned expected_depth = check->previous_depth + (kind == COLLISION_BRANCH_MESH);
-    if (arm_execution()->call_depth != expected_depth) return;
-    check->pending = false;
-    const void *frame = race_tick_mapped_stack(check->address, check->size);
-    const uint32_t *group_type = kind == COLLISION_BRANCH_GROUP
-        ? race_tick_mapped_stack(cpu->esp + COLLISION_BRANCH_STACK + 4, sizeof(*group_type)) : NULL;
-    const bool memory = frame && !memcmp(frame, check->words, check->size)
-        && (kind != COLLISION_BRANCH_GROUP || (group_type && !*group_type));
-    const bool registers = cpu->eip == expected->eip && cpu->esp == expected->esp
-        && cpu->eax == expected->eax && cpu->ecx == expected->ecx && cpu->edx == expected->edx
-        && cpu->ebx == expected->ebx && cpu->ebp == expected->ebp
-        && cpu->esi == expected->esi && cpu->edi == expected->edi
-        && !((eflags_pack(cpu) ^ eflags_pack(expected)) & FLAGS)
-        && cpu->fpu_valid == expected->fpu_valid && cpu->fpu_top == expected->fpu_top
-        && cpu->fpu_sw == expected->fpu_sw && !memcmp(cpu->st, expected->st, sizeof(cpu->st));
-    finish_initial_tick_check(&initial_checks.branch);
-    collision_branches[kind].failed = !registers || !memory;
-    if (collision_branches[kind].failed || ++collision_branches[kind].verified == COLLISION_BRANCH_CHECKS)
-        fprintf(report, "tick_collision_branch_verify=%s kind=%u checks=%u registers=%u stack=%u\n",
-            collision_branches[kind].failed ? "FAIL" : "PASS", kind, collision_branches[kind].verified, registers, memory);
-}
-
-static bool run_collision_children(CPU *cpu, CollisionChildCheck *check)
-{
-    if (collision_child_failed || check->pending || cpu->edi >= cpu->ebp || cpu->ebp > 512 || cpu->esp < 12) return false;
-    if (initial_tick_preflight && collision_child_checks >= COLLISION_CHILD_CHECKS) return false;
-    const uint32_t children = rd32(cpu->ebx + 0x18);
-    const uint32_t *nodes = race_tick_mapped_read(children, cpu->ebp * sizeof(*nodes));
-    uint32_t *scratch = race_tick_mapped_stack(cpu->esp - sizeof(check->stack_words), sizeof(check->stack_words));
-    if (!nodes || !scratch) return false;
-    const uint32_t all = rd32(COLLISION_CHILD_ALL), any = rd32(COLLISION_CHILD_ANY);
-    const uint32_t first = cpu->edi;
-    uint32_t child = cpu->esi, eax = cpu->eax, ecx = cpu->ecx;
-    uint32_t call_return = 0, call_child = 0;
-    unsigned index = first;
-    for (; index < cpu->ebp; ++index) {
-        child = nodes[index];
-        if (!child) continue;
-        const uint32_t *flags = race_tick_mapped_read(child + 8, sizeof(*flags));
-        if (!flags) return false;
-        call_return = 0x00444caf;
-        call_child = child;
-        eax = all;
-        ecx = *flags & all;
-        if (ecx != all) continue;
-        call_return = 0x00444cc7;
-        eax = *flags;
-        ecx = any;
-        if (eax & any) break;
-    }
-
-    const bool verify = collision_child_checks < COLLISION_CHILD_CHECKS;
-    CPU *next = cpu;
-    uint32_t *call = scratch;
-    if (verify) {
-        start_initial_tick_check(&initial_checks.children);
-        check->expected = *cpu;
-        check->pending = true;
-        check->stack_written = call_return != 0;
-        next = &check->expected;
-        call = check->stack_words;
-    }
-    if (call_return) {
-        call[0] = call_return;
-        call[1] = call_child;
-        call[2] = 0;
-    }
-    next->edx = children;
-    next->eax = eax;
-    next->ecx = ecx;
-    next->esi = child;
-    next->edi = index;
-    if (index < cpu->ebp) {
-        flags_add(next, cpu->esp - 8, 8, 4);
-        flags_logicz(next, eax & any, 4);
-        next->eip = COLLISION_CHILD_MATCH;
-    } else {
-        flags_sub(next, index, cpu->ebp, 4);
-        next->eip = COLLISION_CHILD_END;
-    }
-    if (verify) return false;
-    collision_child_skipped += index - first;
-    ++collision_child_calls;
-    return true;
-}
-
-static void verify_collision_children(CPU *cpu, CollisionChildCheck *check)
-{
-    CPU *expected = &check->expected;
-    if (cpu->esp != expected->esp || (cpu->eip != COLLISION_CHILD_MATCH && cpu->eip != COLLISION_CHILD_END)) return;
-    check->pending = false;
-    const uint32_t *stack = race_tick_mapped_read(cpu->esp - sizeof(check->stack_words), sizeof(check->stack_words));
-    const bool registers = cpu->eip == expected->eip && cpu->eax == expected->eax && cpu->ecx == expected->ecx
-        && cpu->edx == expected->edx && cpu->esi == expected->esi && cpu->edi == expected->edi
-        && cpu->ebx == expected->ebx && cpu->ebp == expected->ebp
-        && !((eflags_pack(cpu) ^ eflags_pack(expected)) & FLAGS);
-    const bool scratch = !check->stack_written || (stack && !memcmp(stack, check->stack_words, sizeof(check->stack_words)));
-    finish_initial_tick_check(&initial_checks.children);
-    collision_child_failed = !registers || !scratch;
-    if (collision_child_failed || ++collision_child_checks == COLLISION_CHILD_CHECKS) {
-        fprintf(report, "tick_collision_children_verify=%s checked=%u registers=%u stack=%u pc=%08" PRIx32 "\n",
-            collision_child_failed ? "FAIL" : "PASS", collision_child_checks, registers, scratch, cpu->eip);
-    }
-}
-
 static void fill_group_records(CPU *cpu, MeshGroupRecord *records, unsigned count,
     const uint32_t matrix[12], const uint32_t attributes[2], uint32_t root_records)
 {
@@ -4596,9 +4537,9 @@ static bool run_group_records(CPU *cpu, bool *error)
         return false;
     }
     MeshGroupRecord *records = at(cpu->eax, bytes);
-    const uint32_t *matrix = at(cpu->ecx, 48);
-    const uint32_t *attributes = at(attributes_addr, 8);
-    const uint32_t *root_records = at(root + 0x78, 4);
+    const uint32_t *matrix = look(cpu->ecx, 48);
+    const uint32_t *attributes = look(attributes_addr, 8);
+    const uint32_t *root_records = look(root + 0x78, 4);
     if (!records || !matrix || !attributes || !root_records || !root || (root & 3)) {
         return false;
     }
@@ -5237,7 +5178,7 @@ static bool run_cached_inverse(CPU *cpu)
     if (inverse_pending.entry && cpu->eip == MESH_INVERSE_RETURN && cpu->esp == inverse_pending.stack + 4) {
         MeshInverse *entry = inverse_pending.entry;
         void *out = at(inverse_pending.output, sizeof(entry->result));
-        const uint32_t *stack = at(inverse_pending.stack - 4, 4 * sizeof(*stack));
+        const uint32_t *stack = look(inverse_pending.stack - 4, 4 * sizeof(*stack));
         const bool state = out && stack && cpu->eax == inverse_pending.input
             && cpu->ecx == stack[0] && cpu->edx == entry->model[9] && !cpu->fpu_valid && !cpu->fpu_top
             && !((eflags_pack(cpu) ^ inverse_pending.flags) & FLAGS);
@@ -5262,14 +5203,14 @@ static bool run_cached_inverse(CPU *cpu)
     }
     if (inverse_failed || inverse_pending.entry || cpu->eip != MESH_INVERSE
         || cpu->fpu_valid || cpu->fpu_top || (cpu->esp & 3) || cpu->esp < 4) return false;
-    const uint32_t *stack = at(cpu->esp - 4, 4 * sizeof(*stack));
+    const uint32_t *stack = look(cpu->esp - 4, 4 * sizeof(*stack));
     if (!stack || stack[1] != MESH_INVERSE_RETURN || (stack[2] & 3) || (stack[3] & 3)
         || stack[2] != cpu->ebp - 0x40 || stack[3] != cpu->esi
         || ranges_overlap(stack[2], 48, stack[3], 48)
         || ranges_overlap(stack[2], 48, cpu->esp - 4, 16)
         || ranges_overlap(stack[3], 48, cpu->esp - 4, 16)) return false;
     const uint32_t input = stack[3], output = stack[2];
-    const uint32_t *model = at(input, 48);
+    const uint32_t *model = look(input, 48);
     void *out = at(output, 48);
     if (!model || !out) return false;
     const uint32_t hash = (model[0] ^ model[4] ^ model[8] ^ model[9] ^ model[11]) * UINT32_C(2654435761);
@@ -6493,12 +6434,6 @@ static bool run_spline_call(CPU *cpu, SplineShadow *shadow)
     SITE(POD_NORMAL_RESUME) \
     SITE(POD_DEFORM_COPY) \
     SITE(POD_DEFORM_COPY_END) \
-    SITE(COLLISION_CHILDREN) \
-    SITE(COLLISION_CHILD_MATCH) \
-    SITE(COLLISION_CHILD_END) \
-    SITE(COLLISION_BOX_ENTRY) \
-    SITE(COLLISION_BOX_ACCEPT) \
-    SITE(COLLISION_BOX_REJECT) \
     SITE(POD_LOD_COMPARE) \
     SITE(PLAYER_CONTROL) \
     SITE(SPLINE_ENTRY) \
@@ -6540,7 +6475,8 @@ static bool run_spline_call(CPU *cpu, SplineShadow *shadow)
     SITE(LIST_START) \
     SITE(LIST_PACK) \
     SITE(LIST_RETURN_OPAQUE) \
-    SITE(LIST_RETURN_ALPHA)
+    SITE(LIST_RETURN_ALPHA) \
+    LOAD_PATHS_SITES(SITE)
 
 enum { DISPATCH_CODE_BEGIN = 0x00400000, DISPATCH_CODE_END = 0x004b0000 };
 static uint8_t dispatch_code_bits[(DISPATCH_CODE_END - DISPATCH_CODE_BEGIN) / 8];
@@ -6747,7 +6683,7 @@ static bool dispatch_boundary(uint32_t pc)
         || pc == SCENE_DRAIN_MODELS || pc == SCENE_MODEL_QUEUE_DONE)) return true;
 #endif
 #endif
-    if (pc == 0x00431ef0) return true;
+    if (pc == 0x431ef0) return true;  // no leading zeros: see special_addresses in generate_native_functions.py
     if ((audit_hud_output || audit_hud_geometry || native_hud_glyphs)
         && (pc == HUD_SPRITE_DRAW || pc == HUD_TEXT_RETURN || pc == TOP_TEXT_RETURN))
         return true;
@@ -7034,8 +6970,54 @@ static void pace_game_thread(void)
     image_pace.delay_us += image_pace.released - now;
 }
 
+void race_tick_handoff_mark(HandoffMark mark)
+{
+    if (handoff.on) handoff.at[mark] = sceKernelGetSystemTimeWide();
+}
+
+static void note_handoff_join(uint64_t arrived, uint64_t joined)
+{
+    if (handoff.copied && scene_dispatch.began > handoff.copied) {
+        handoff.start_us += scene_dispatch.began - handoff.copied;
+        ++handoff.starts;
+    }
+    handoff.copied = 0;
+    handoff.on = ++handoff.joins % HANDOFF_EVERY == 0 && armed && !menu_race && scene_dispatch.okay;
+    if (!handoff.on) return;
+    memset(handoff.at, 0, sizeof(handoff.at));
+    handoff.at[HANDOFF_JOINED] = joined;
+    const bool late = scene_dispatch.ended > arrived;
+    handoff.late += late;
+    handoff.sums[HANDOFF_JOINED] += joined - (late ? scene_dispatch.ended : arrived);
+}
+
+// The game thread starts the copy at `now`. A mark that did not come (no depth lock without a sun) takes the time of the one before.
+static void note_handoff_copy(uint64_t now)
+{
+    handoff.at[HANDOFF_COPY] = now;
+    for (unsigned i = HANDOFF_JOINED + 1; i < HANDOFF_MARKS; ++i) {
+        if (handoff.at[i] < handoff.at[i - 1]) handoff.at[i] = handoff.at[i - 1];
+        handoff.sums[i] += handoff.at[i] - handoff.at[i - 1];
+    }
+    const uint64_t all = now - handoff.at[HANDOFF_JOINED];
+    handoff.all += all;
+    if (all > handoff.most) handoff.most = all;
+    ++handoff.pictures;
+}
+
+static void report_handoff(void)
+{
+    static const char *const names[HANDOFF_MARKS] = {"wake", "changes", "touches", "fill", "lock", "hud", "region", "gates"};
+    const uint64_t n = handoff.pictures ? handoff.pictures : 1;
+    fprintf(report, "frame_image_gap pictures=%u late=%u", handoff.pictures, handoff.late);
+    for (unsigned i = 0; i < HANDOFF_MARKS; ++i) fprintf(report, " %s_us=%" PRIu64, names[i], handoff.sums[i] / n);
+    fprintf(report, " all_us=%" PRIu64 " most_us=%" PRIu64 " start_us=%" PRIu64 "\n", handoff.all / n, handoff.most,
+        handoff.start_us / (handoff.starts ? handoff.starts : 1));
+}
+
 static void note_image_pace(uint64_t arrived, uint64_t joined)
 {
+    note_handoff_join(arrived, joined);
     if (!scene_dispatch.okay || !scene_dispatch.tail_view_done || !scene_dispatch.tail_opaque_done) {
         image_pace.filled = 0;
         image_pace.last_end = 0;
@@ -7211,8 +7193,13 @@ static bool step_region(CPU *cpu, MenuWidgetDispatch *widgets, const RaceArmExec
 #if VITA_GOG_NATIVE
     // Translations with a special entry start here, after the main loop's
     // handling of that address (race_tick_call leaves them to the old path).
+#if VITA_GOG_RACE_PLAY
+    const bool callee = execution == &game_execution && callee_entry(cpu->eip);
+#else
+    const bool callee = false;
+#endif
     if (execution == &game_execution && race_native_mode == RACE_NATIVE_ON && race_native_frame_on
-        && race_native_is_loop_entry(cpu->eip) && native_eligible(execution)) {
+        && (callee || race_native_is_loop_entry(cpu->eip)) && native_eligible(execution)) {
         native_pages();
 #if VITA_GOG_RACE_PLAY
         const bool region_call = tick_sampling && region_sampled && game_execution.call_depth;
@@ -7223,6 +7210,9 @@ static bool step_region(CPU *cpu, MenuWidgetDispatch *widgets, const RaceArmExec
         }
 #endif
         race_native_fiber_host = true;
+#if VITA_GOG_RACE_PLAY
+        if (callee) count_callee(cpu->eip);
+#endif
         const RaceNativeResult ran = race_native_call(cpu, cpu->eip, &game_execution.x87_sticky,
             &game_execution.x87_control);
 #if VITA_GOG_RACE_PLAY
@@ -7419,7 +7409,6 @@ static bool run_region_body_inner(RaceArmExecution *execution, RaceRegion region
         && !(spline_failed[spline_variant][0] && spline_failed[spline_variant][1]);
     SplineShadow spline_shadow = {0};
     const bool native_connection = region == RACE_REGION_TICK && armed && !menu_race && race_drive_boonta_native_connection();
-    const bool native_collision_children = (native_connection || initial_tick_preflight) && race_drive_native_collision_tree();
     PodNormalCheck normal_check = {0};
     PodDeformCheck deform_check = {0};
     const bool hud_probe_region = profile_race_hud && armed
@@ -7474,16 +7463,7 @@ static bool run_region_body_inner(RaceArmExecution *execution, RaceRegion region
     const unsigned initial_check_frame = region == RACE_REGION_TICK && race_drive_profile_initial_tick_checks()
         ? race_drive_boonta_frame() : 0;
     initial_checks.enabled = initial_tick_preflight || (initial_check_frame >= 2 && initial_check_frame <= 4);
-    if (initial_checks.enabled) {
-        memset(&initial_checks.branch, 0, sizeof(initial_checks.branch));
-        memset(&initial_checks.children, 0, sizeof(initial_checks.children));
-        memset(&initial_checks.box, 0, sizeof(initial_checks.box));
-        memset(&initial_checks.spline, 0, sizeof(initial_checks.spline));
-    }
-    CollisionChildCheck child_check = {0};
-    CollisionBranchCheck branch_check = {0};
-    CollisionBoxCheck box_check = {0};
-    const bool native_collision_box = native_connection && race_drive_native_collision_box();
+    if (initial_checks.enabled) memset(&initial_checks.spline, 0, sizeof(initial_checks.spline));
     const bool inspect_vector = region == RACE_REGION_TICK && race_drive_vector_length_trial();
     VectorLengthShadow vector_shadow = {0};
 #if VITA_GOG_COLLISION_LIVE
@@ -7577,7 +7557,9 @@ static bool run_region_body_inner(RaceArmExecution *execution, RaceRegion region
         race_tick_call(&cpu, entry);  // the whole function as a translation, not block by block
         if (fiber_host) race_native_fiber_host = previous_host;
         // A fiber that handed over at once also stands at the entry, but waits for the end: the loop runs that part.
-        if (cpu.eip == entry && race_native_fiber_depth() == fibers && race_native_mode != RACE_NATIVE_SHADOW) {
+        // 11.44: an island in blocks has no translation: race_tick_call made the call, the loop runs the function.
+        if (cpu.eip == entry && race_native_fiber_depth() == fibers && race_native_mode != RACE_NATIVE_SHADOW
+            && !load_sites[load_site].blocks) {
             const unsigned reason = native_block_reason(execution);
             ++load_emulated;  // this call as until 10.28
             ++load_sums[load_site].emulated;
@@ -7620,7 +7602,7 @@ static bool run_region_body_inner(RaceArmExecution *execution, RaceRegion region
             tree_calls += cpu.eip == MENU_TREE;
             default_callbacks += cpu.eip == MENU_DEFAULT_CALLBACK;
         }
-        if (cpu.eip == 0x00431ef0) {
+        if (cpu.eip == 0x431ef0) {  // only calls of the old path come here (11.37)
             menu_material = rd32(cpu.esp + 4);
             menu_material_textures = menu_material_surface = menu_material_vtable = 0;
             if (menu_material && uc_mem_read(guest, menu_material + 0x90, &menu_material_textures,
@@ -7681,18 +7663,11 @@ static bool run_region_body_inner(RaceArmExecution *execution, RaceRegion region
             note_scene_deformation(cpu.ecx, (POD_DEFORM_BLOCKS + 1) * sizeof(((PodDeformTemplate *)0)->vertices[0]));
             note_scene_deformation(cpu.ebx, (POD_DEFORM_BLOCKS + 1) * sizeof(((PodDeformTemplate *)0)->colors[0]));
         }
-        if (native_connection || initial_tick_preflight) {
+        if (native_connection) {
             if (normal_check.pending) verify_pod_normal(&cpu, &normal_check);
             if (deform_check.pending) verify_pod_deform_copy(&cpu, &deform_check);
-            if (child_check.pending) verify_collision_children(&cpu, &child_check);
-            if (branch_check.pending) verify_collision_branch(&cpu, &branch_check);
-            if (box_check.pending) verify_collision_box(&cpu, &box_check);
-            if ((native_collision_children && !race_tick_chain_calls && cpu.eip == COLLISION_BRANCH_ENTRY
-                    && run_collision_branch(&cpu, &branch_check))
-                || (native_collision_children && cpu.eip == COLLISION_CHILDREN && run_collision_children(&cpu, &child_check))
-                || (native_collision_box && cpu.eip == COLLISION_BOX_ENTRY && run_collision_box(&cpu, &box_check))
-                || (native_connection && cpu.eip == POD_NORMAL && run_pod_normal(&cpu, &normal_check))
-                || (native_connection && cpu.eip == POD_DEFORM_COPY && run_pod_deform_copy(&cpu, &deform_check))) {
+            if ((cpu.eip == POD_NORMAL && run_pod_normal(&cpu, &normal_check))
+                || (cpu.eip == POD_DEFORM_COPY && run_pod_deform_copy(&cpu, &deform_check))) {
                 ++native;
                 continue;
             }
@@ -8007,6 +7982,19 @@ static bool run_region_body_inner(RaceArmExecution *execution, RaceRegion region
             if (tick_sampling) publish_sample(execution);
 #endif
         }
+#if VITA_GOG_RACE_PLAY && VITA_GOG_NATIVE
+        // 11.45: materials and pictures of the loaders (load_paths.c). A malloc inside starts its translation from here.
+        if (!armed && execution == &game_execution && !scene_block && race_native_mode == RACE_NATIVE_ON && race_native_frame_on) {
+            const bool previous_host = race_native_fiber_host;
+            race_native_fiber_host = true;
+            const bool done = load_paths_step(&cpu);
+            race_native_fiber_host = previous_host;
+            if (done) {
+                ++native;
+                continue;
+            }
+        }
+#endif
 #if VITA_GOG_RACE_PLAY
 #if VITA_GOG_RACE_HUD
 #if VITA_GOG_SPLINE_MATRIX
@@ -8795,8 +8783,6 @@ static bool run_region_body_inner(RaceArmExecution *execution, RaceRegion region
 #if VITA_GOG_NATIVE
                         && !native_due(execution, &cpu)
 #endif
-                        && (!native_collision_children || (cpu.eip != COLLISION_BRANCH_ENTRY
-                            && cpu.eip != COLLISION_BRANCH_MESH_ENTRY))
 #if VITA_GOG_RACE_HUD && VITA_GOG_WORLD_CULL
                         && (!clipped_mesh_return || cpu.eip != clipped_mesh_return)
 #endif
@@ -8850,13 +8836,34 @@ bridge_block: ;
         if (draw && (armed || region == RACE_REGION_LOAD || !menu_host_emulated) && !scene_block && execution == &game_execution
             && cpu.eip >= 0x50000000
             && !direct_host_off && (region == RACE_REGION_TICK || region == RACE_REGION_MENU_PRELUDE
-                || region == RACE_REGION_HUD_OCCLUSION || region == RACE_REGION_LOAD)
+                || region == RACE_REGION_HUD_OCCLUSION || region == RACE_REGION_LOAD
+                // 11.44: the depth buffer lock of the occlusion test in pictures that the game thread draws (camera flight, countdown):
+                // two bridges, 0.5 ms each picture. Not while CPU2 draws: the lock fetches its picture first, with the hook.
+                || (region == RACE_REGION_HUD && !race_tick_scene_tail_running()))
             && race_tick_direct_host(cpu.eip)) {
             uint32_t result;
             unsigned argument_bytes;
             if (draw(guest, user, cpu.eip, cpu.esp, &result, &argument_bytes)) {
                 cpu.eax = result;
                 race_tick_ret(&cpu, argument_bytes);
+                ++native;
+                continue;
+            }
+        }
+        if (cpu.eip >= 0x50000000 && !scene_block && execution == &game_execution) {
+            const RaceMenuHost host = race_tick_direct_menu_host(cpu.eip);
+            // 11.37: _read is translated for the file calls of the game; its Unicorn hook (menu_memory_sites) no longer sees them.
+            // CPU2 finishes its menu picture before the read writes into the game memory or the heap grows.
+            if ((host == RACE_MENU_HOST_FILE_READ || host == RACE_MENU_HOST_HEAP) && menu_image_entered()
+                && !menu_memory_event(host == RACE_MENU_HOST_HEAP ? MENU_WAIT_CRT : MENU_WAIT_FILE, cpu.eip, rd32(cpu.esp))) return false;
+            uint32_t result;
+            unsigned argument_bytes;
+            if (draw && host != RACE_MENU_HOST_NONE && race_tick_menu_host_allowed() && !race_view_serial_private_stack()
+                && (host != RACE_MENU_HOST_DRAW || (menu_host_region(region) && !race_tick_scene_tail_running()))
+                && draw(guest, user, cpu.eip, cpu.esp, &result, &argument_bytes)) {
+                cpu.eax = result;
+                race_tick_ret(&cpu, argument_bytes);
+                ++menu_host_calls[host];
                 ++native;
                 continue;
             }
@@ -8901,8 +8908,15 @@ bridge_block: ;
             // translation on Unicorn. A stop there would not move: step one
             // instruction past it; later bridges stop at the await again.
             uint32_t stepped = 0;
-            if (!transfer(&cpu, true) || uc_emu_start(guest, pc, 0, 0, 1) != UC_ERR_OK
-                || uc_reg_read(guest, UC_X86_REG_EIP, &stepped) != UC_ERR_OK || !transfer(&cpu, false)) {
+            bool moved = transfer(&cpu, true);
+#if VITA_GOG_RACE_PLAY
+            unicorn_ledger_begin(LEDGER_CHECK, region, pc);
+#endif
+            moved = moved && uc_emu_start(guest, pc, 0, 0, 1) == UC_ERR_OK;
+#if VITA_GOG_RACE_PLAY
+            unicorn_ledger_end();
+#endif
+            if (!moved || uc_reg_read(guest, UC_X86_REG_EIP, &stepped) != UC_ERR_OK || !transfer(&cpu, false)) {
                 fprintf(report, "race_tick_error=native_await_step pc=%08" PRIx32 "\n", pc);
                 return false;
             }
@@ -8948,7 +8962,7 @@ bridge_block: ;
             continue;
         }
 #endif
-        if (!first_unlifted && cpu.eip >= 0x00401000 && cpu.eip < 0x004a5000
+        if (!first_unlifted && cpu.eip >= 0x401000 && cpu.eip < 0x004a5000
             && cpu.eip != 0x00426920 && cpu.eip != 0x00440df0 && cpu.eip != 0x00480540
             && cpu.eip != 0x004276c0 && cpu.eip != 0x00427880) {
             first_unlifted = cpu.eip;
@@ -9272,26 +9286,10 @@ bridge_block: ;
         " pending=%u done=%u\n", connection_frame, connection_calls, connection_omitted,
         connection_us, connection_return != 0, done);
     if (initial_checks.enabled) {
-        fprintf(report, "race_initial_checks load=%u frame=%u branch_count=%u branch_us=%" PRIu64
-            " children_count=%u children_us=%" PRIu64 " box_count=%u box_us=%" PRIu64
-            " spline_count=%u spline_us=%" PRIu64 " prerelease=%u\n",
+        fprintf(report, "race_initial_checks load=%u frame=%u spline_count=%u spline_us=%" PRIu64 " prerelease=%u\n",
             race_drive_load_count(), initial_tick_preflight ? 0 : initial_check_frame,
-            initial_checks.branch.count, initial_checks.branch.elapsed,
-            initial_checks.children.count, initial_checks.children.elapsed, initial_checks.box.count, initial_checks.box.elapsed,
             initial_checks.spline.count, initial_checks.spline.elapsed, initial_tick_preflight);
         initial_checks.enabled = false;
-    }
-    if (child_check.pending) {
-        fputs("tick_collision_children_verify=INCOMPLETE\n", report);
-        collision_child_failed = true;
-    }
-    if (branch_check.pending) {
-        fprintf(report, "tick_collision_branch_verify=INCOMPLETE kind=%u\n", branch_check.kind);
-        collision_branches[branch_check.kind].failed = true;
-    }
-    if (box_check.pending) {
-        fputs("tick_collision_box_verify=INCOMPLETE\n", report);
-        collision_box_failed = true;
     }
     if (normal_check.pending || deform_check.pending) {
         fputs("tick_connection_verify=INCOMPLETE\n", report);
@@ -9350,7 +9348,7 @@ static bool run_region_body(RaceArmExecution *execution, RaceRegion region, uint
     const bool active = region_sampled && !region_sampling_done && tick_sampler >= 0
         && (!scene_dispatch.enabled || scene_dispatch.drop_cold)
         && !(scene_block && scene_dispatch.tail_job)
-        && region >= RACE_REGION_TICK && (menu_sampling ? menu_screen > 0 && region <= RACE_REGION_LOAD
+        && region >= RACE_REGION_TICK && (menu_sampling ? (menu_screen > 0 || load_profile_on) && region <= RACE_REGION_LOAD
             : (region <= RACE_REGION_LIST || region >= RACE_REGION_HUD_OCCLUSION) && race_drive_boonta_frame() >= 9);
     if (!active) return run_region_body_inner(execution, region, entry, resume, bridge, draw, user, scene_block);
     const bool outer = tick_sampling;
@@ -9359,7 +9357,7 @@ static bool run_region_body(RaceArmExecution *execution, RaceRegion region, uint
     const uint32_t outer_tree0 = atomic_load_explicit(&sampled_tree[0], memory_order_relaxed);
     const uint32_t outer_tree1 = atomic_load_explicit(&sampled_tree[1], memory_order_relaxed);
     tick_sampling = true;
-    sample_region = menu_sampling ? (unsigned)menu_screen & 15 : region;
+    sample_region = menu_sampling ? (menu_screen > 0 ? (unsigned)menu_screen & 15 : 0) : region;
     ++region_sample_runs;
     uint32_t *stack = sample_stack_of(execution);
     region_detail = 1;
@@ -9397,7 +9395,7 @@ static bool run_region(RaceRegion region, uint32_t entry, uint32_t *resume,
             " size=%u unicorn=%d\n", execution->failed_write ? "write" : "read", cpu.eip,
             execution->failed_address, (unsigned)execution->failed_size, execution->failed_error);
 #if VITA_GOG_RACE_PLAY
-        if (cpu.eip >= 0x00431ef0 && cpu.eip < 0x00431fd0) {
+        if (cpu.eip >= 0x431ef0 && cpu.eip < 0x431fd0) {
             fprintf(report, "menu_material_failure material=%08" PRIx32 " textures=%08" PRIx32
                 " surface=%08" PRIx32 " vtable=%08" PRIx32 "\n",
                 menu_material, menu_material_textures, menu_material_surface, menu_material_vtable);
@@ -9420,6 +9418,165 @@ static bool run_region(RaceRegion region, uint32_t entry, uint32_t *resume,
     return finished;
 }
 #undef cpu
+
+#if VITA_GOG_FRAME_GAP
+// ---- 11.41: the code between the regions (frame_gap.c) ----------------------------
+// The gap is no region: the hooks report the next one while `running` is off (race_tick_gap_code), and it has no end address. It uses
+// the registers, the translations and the blocks of the dispatcher, and the block pages of the frame (generate_frame_gap.py).
+bool race_tick_gap_page(CPU *c);                             // frame_gap_pages.c
+void race_tick_gap_block_call(CPU *c, uint32_t target);
+static uint32_t gap_block_entry;  // the function runs as blocks, not as its translation
+
+bool race_tick_gap_allowed(void)
+{
+    // The first pictures of a race stay as they are (reference pictures, checks of the fast paths, CPU2 not started yet).
+    return armed && !menu_race && !disabled && !game_execution.running && race_native_mode == RACE_NATIVE_ON && race_native_frame_on
+        && direct_operands && race_tick_flow_fast && prelude_native && !race_view_memory_enabled && !race_view_serial_active()
+        && ftol_checked == FTOL_CHECKS && !ftol_mismatch && race_tick_boonta_frame() >= 9;
+}
+
+// 11.44: the 3D menus on their translated paths (hangar_native). Everything the player could notice at once stays with the emulator as
+// before: the 2D menus (profiles, settings, text fields), dialogs with their own message loop, the keyboard of the Vita, the scenes of an
+// unlocked racer and of the winner, the first pictures of each page, and every load.
+bool race_tick_gap_menu_allowed(void)
+{
+    enum { CALM_PICTURES = 8, MODAL_DIALOG = 0x4d87b0 };
+    if (!hangar_native || armed || menu_race || disabled || hangar_disabled || game_execution.running || direct_host_off
+        || race_native_mode != RACE_NATIVE_ON || !race_native_frame_on || ftol_mismatch || race_view_memory_enabled
+        || race_view_serial_active() || race_tick_scene_tail_running() || frame_image_tracking || !race_drive_menu_renderer()
+        || race_drive_benchmark() || race_drive_before_start() || hangar_frames < CALM_PICTURES || text_entry_dialog_open()) return false;
+    switch (hangar_screen) {
+    case 3: case 4: case 5: case 7: case 8: case 9: case 12: case 13: case 18: break;
+    default: return false;
+    }
+    uint32_t modal;
+    return uc_mem_read(guest, MODAL_DIALOG, &modal, sizeof(modal)) == UC_ERR_OK && !modal;
+}
+
+// In a menu the regions turn these paths on for their own time (menu_direct), so the gap does as well.
+static struct {
+    bool menu, on, flow, heap;
+} gap_paths;
+
+void race_tick_gap_code(bool on)
+{
+    if (gap_paths.menu && on != gap_paths.on) {
+        if (on) {
+            gap_paths.flow = race_tick_flow_fast;
+            gap_paths.heap = race_tick_heap_inline;
+            race_tick_flow_fast = true;
+            race_tick_heap_inline = !heap_check_failed && race_tick_heap_memory.size;
+        } else {
+            race_tick_flow_fast = gap_paths.flow;
+            race_tick_heap_inline = gap_paths.heap && !heap_check_failed;
+        }
+        gap_paths.on = on;
+    }
+    race_tick_inline_memory = on && (direct_operands || gap_paths.menu) && !race_view_memory_sampling();
+    game_execution.running = on;
+}
+
+bool race_tick_gap_from_engine(void)
+{
+    uint32_t pc;
+    if (uc_reg_read(guest, UC_X86_REG_EIP, &pc) != UC_ERR_OK || !transfer(&game_execution.cpu, false)) return false;
+    game_execution.cpu.eip = pc;
+    return true;
+}
+
+bool race_tick_gap_to_engine(uint32_t pc)
+{
+    return transfer(&game_execution.cpu, true) && uc_reg_write(guest, UC_X86_REG_EIP, &pc) == UC_ERR_OK;
+}
+
+bool race_tick_gap_begin(uint32_t pc, bool menu)
+{
+    gap_paths.menu = menu;
+    // As race_view_guest_execute, whose place the gap takes.
+    if (race_tick_scene_scratch_live && !race_tick_scene_tail_running() && !race_tick_scene_scratch_game_tail(pc))
+        race_tick_scene_scratch_bridge(pc);
+    game_execution.cpu = (CPU){.eip = pc, .fs_base = 0x30000000};
+    game_execution.call_depth = 0;
+    game_execution.div_native = true;
+    gap_block_entry = 0;
+    // As run_region: 53 bit precision, forward string operations; the frame keeps nothing on the x87 stack at these addresses.
+    if (!transfer(&game_execution.cpu, false) || (game_execution.x87_control & 0x0f00) != 0x0200 || (game_execution.guest_flags & 0x400)
+        || game_execution.cpu.fpu_valid || race_native_fiber_depth()) return false;
+    if (frame_image_tracking) frame_image_serial(false);
+    race_tick_gap_code(true);
+    return true;
+}
+
+void *race_tick_gap_cpu(void)
+{
+    return &game_execution.cpu;
+}
+
+// A call of a function that has to stay on the block pages (BLOCK_CALLS in generate_frame_gap.py).
+void race_tick_gap_block_call(CPU *c, uint32_t target)
+{
+    RaceArmExecution *const execution = &game_execution;
+    if (execution->call_depth == CALL_DEPTH) {
+        execution->failed_address = target;
+        longjmp(execution->failure, 2);
+    }
+    execution->return_stack[execution->call_depth] = c->esp;
+    execution->return_address[execution->call_depth++] = rd32(c->esp);
+    c->eip = gap_block_entry = target;
+}
+
+bool race_tick_gap_due(void)
+{
+    return native_due(&game_execution, &game_execution.cpu);
+}
+
+bool race_tick_gap_step(void)
+{
+    RaceArmExecution *const execution = &game_execution;
+    CPU *const c = &execution->cpu;
+    gap_where = c->eip;
+    if (native_due(execution, c)) {
+        native_resume_from_loop(execution, c);
+        return true;
+    }
+    if (execution->call_depth && c->eip == execution->return_address[execution->call_depth - 1]
+        && c->esp > execution->return_stack[execution->call_depth - 1]) --execution->call_depth;
+    if (c->eip == FTOL) {
+        int64_t value;
+        if (!ftol_result(c, &value)) return false;
+        run_ftol(c, value);
+        return true;
+    }
+    // The page first: it holds functions whose translation must not run here (BLOCK_CALLS, the hook inside swrSound_LoadSound).
+    const bool blocks_only = c->eip == gap_block_entry;
+    gap_block_entry = 0;
+    if (region_sampled) atomic_store_explicit(&sampled_in_block, 1, memory_order_relaxed);
+    race_native_fiber_host = true;
+    const bool stepped = race_tick_gap_page(c) || (blocks_only && race_tick_step(c));
+    race_native_fiber_host = false;
+    if (region_sampled) atomic_store_explicit(&sampled_in_block, 0, memory_order_relaxed);
+    return stepped || step_region(c, NULL, execution);
+}
+
+// What the gap runs itself, for the samples: a hook or a call into the host.
+void race_tick_gap_at(uint32_t pc)
+{
+    gap_where = pc;
+}
+
+int race_tick_gap_guarded(int (*body)(void *), void *user)
+{
+    const int failure = setjmp(game_execution.failure);
+    if (!failure) return body(user);
+    const RaceArmExecution *const execution = &game_execution;
+    race_native_fiber_host = false;
+    race_tick_gap_code(false);
+    fprintf(report, "frame_gap_error=%s access=%s pc=%08" PRIx32 " address=%08" PRIx32 " size=%u unicorn=%d depth=%u\n",
+        failure == 1 ? "memory" : "call_depth_or_translation", execution->failed_write ? "write" : "read", execution->cpu.eip, execution->failed_address,
+        (unsigned)execution->failed_size, execution->failed_error, execution->call_depth);
+    return -1;
+}
+#endif
 
 #if VITA_GOG_RACE_PLAY
 static void copy_scene_execution(RaceArmExecution *to, const RaceArmExecution *from)
@@ -9517,6 +9674,8 @@ static void worker_begin_job(void);
 static void worker_end_job(void);
 static bool worker_direct_allowed(void);
 static void worker_report(void);
+static void vertex_report(void);
+static void count_scene_picture(void);
 #endif
 
 // Stage B: the original viewport function from its first instruction, then the final lists, all on CPU2's memory image.
@@ -9530,6 +9689,7 @@ static bool run_scene_dispatch_image(void)
             scene_dispatch.bridge, scene_dispatch.draw, scene_dispatch.user, true)) return false;
     wide_view_hud_faces_end(WIDE_HUD_WORKER);
     scene_dispatch.tail_view_done = sceKernelGetSystemTimeWide();
+    count_scene_picture();
     WORKER_WHERE(WORKER_AT_COLD);
     // 10.19: a full face cache is drawn in the middle of the scene, past the check for textures that are not loaded. In the camera
     // flight that left holes in the shape of opponents on the background colour.
@@ -9726,6 +9886,7 @@ static int scene_dispatch_worker(SceSize size, void *unused)
     sceKernelSignalSema(scene_dispatch.done, 1);
     while (sceKernelWaitSema(scene_dispatch.ready, 1, NULL) >= 0) {
         if (scene_dispatch.stopping) return 0;
+        scene_worker_fpscr = fpscr_control();
         if (scene_dispatch.copy_job) {
             scene_dispatch.copy_job = false;
             WORKER_WHERE(WORKER_AT_HELP);
@@ -9973,7 +10134,7 @@ static bool bind_scene_material_word(uint32_t address, uint32_t *value)
     SceneMaterialWord *word = scene_material_word(address);
     if (!word) return false;
     if (!word->guest) {
-        const uint32_t *live = at(address, sizeof(*live));
+        const uint32_t *live = look(address, sizeof(*live));
         if (!live) return false;
         *word = (SceneMaterialWord){address, *live};
         if (address < scene_dispatch.first_material_word) scene_dispatch.first_material_word = address;
@@ -9993,7 +10154,7 @@ static void note_scene_material(uint32_t material, uint32_t texture, uint32_t ca
         scene_material_seen_load = load;
     }
     const uint32_t *system = texture && texture <= UINT32_MAX - 0x88
-        ? at(texture + 0x7c, 3 * sizeof(*system)) : NULL;
+        ? look(texture + 0x7c, 3 * sizeof(*system)) : NULL;
     const uint32_t source = system ? system[0] : 0;
     unsigned first = race, last_resident = 0;
     if (texture) {
@@ -10018,7 +10179,7 @@ static void note_scene_material(uint32_t material, uint32_t texture, uint32_t ca
         return;
     }
     const uint32_t *animation = material && material <= UINT32_MAX - 0x90
-        ? at(material + 0x88, 2 * sizeof(*animation)) : NULL;
+        ? look(material + 0x88, 2 * sizeof(*animation)) : NULL;
     const unsigned index = scene_material_miss_count++;
     scene_material_misses[index].load = load;
     scene_material_misses[index].race = race;
@@ -10068,17 +10229,17 @@ static bool scene_hud_sprite_materials_resident(bool final_viewport)
         DRAWN = 0x20, HUD_PASSES = 1 | 0x800, STREAK = 0x4000, PAGE_WORDS = 2,
         MAX_SPRITES = 400, MAX_PAGES = 64
     };
-    const uint32_t *disabled = at(DRAW_DISABLED, sizeof(*disabled));
-    const uint32_t *count = at(COUNT, sizeof(*count));
+    const uint32_t *disabled = look(DRAW_DISABLED, sizeof(*disabled));
+    const uint32_t *count = look(COUNT, sizeof(*count));
     if (disabled && *disabled) return true;
     if (!disabled || !count || *count > MAX_SPRITES) return false;
     if (!*count) return true;
 
     float viewport_x = 0, viewport_y = 0, minimum_scale = 0;
     if (final_viewport) {
-        const uint32_t *hud_flags = at(0x0050c048, sizeof(*hud_flags));
-        const int32_t *text_end = at(0x0050c040, sizeof(*text_end));
-        const uint32_t *visibility = at(0x00e98e90, sizeof(*visibility));
+        const uint32_t *hud_flags = look(0x0050c048, sizeof(*hud_flags));
+        const int32_t *text_end = look(0x0050c040, sizeof(*text_end));
+        const uint32_t *visibility = look(0x00e98e90, sizeof(*visibility));
         // At 0x483f41 the original skips both sprite passes together.
         if (hud_flags && text_end && visibility && (*hud_flags & 0x200)
             && *text_end > 0 && (*visibility & 0x1100) == 0x1100) {
@@ -10087,10 +10248,10 @@ static bool scene_hud_sprite_materials_resident(bool final_viewport)
         }
 
         // DrawSomeSprites uses 0x44f640 to scale by the current target.
-        const int32_t *width = at(0x00ec86c4, sizeof(*width));
-        const int32_t *height = at(0x00ec85e8, sizeof(*height));
-        const double *factors = at(0x004accd8, 2 * sizeof(*factors));
-        const float *limit = at(0x004acce8, sizeof(*limit));
+        const int32_t *width = look(0x00ec86c4, sizeof(*width));
+        const int32_t *height = look(0x00ec85e8, sizeof(*height));
+        const double *factors = look(0x004accd8, 2 * sizeof(*factors));
+        const float *limit = look(0x004acce8, sizeof(*limit));
         if (width && height && factors && limit && *width > 0 && *height > 0
             && isfinite(factors[0]) && isfinite(factors[1]) && isfinite(*limit) && *limit > 0) {
             viewport_x = (float)(*width * factors[0]);
@@ -10100,7 +10261,7 @@ static bool scene_hud_sprite_materials_resident(bool final_viewport)
         }
     }
 
-    const uint32_t (*sprites)[ROW_WORDS] = at(SPRITES, *count * sizeof(*sprites));
+    const uint32_t (*sprites)[ROW_WORDS] = look(SPRITES, *count * sizeof(*sprites));
     if (!sprites) return false;
     for (unsigned index = 0; index < *count; ++index) {
         const uint32_t *sprite = sprites[index];
@@ -10127,12 +10288,12 @@ static bool scene_hud_sprite_materials_resident(bool final_viewport)
         }
         // The two HUD passes at 0x483f65/0x483f92 draw masks 1
         // and 0x800. 0x44f670 consumes their page-table material pointers.
-        const uint32_t *header = at(texture, 0x14);
+        const uint32_t *header = look(texture, 0x14);
         if (!header) return false;
         const int page_count = (int16_t)header[3];
         if (page_count <= 0) continue;
         if (page_count > MAX_PAGES || !header[4]) return false;
-        const uint32_t (*pages)[PAGE_WORDS] = at(header[4], (unsigned)page_count * sizeof(*pages));
+        const uint32_t (*pages)[PAGE_WORDS] = look(header[4], (unsigned)page_count * sizeof(*pages));
         if (!pages) return false;
         for (unsigned page = 0; page < (unsigned)page_count; ++page) {
             // 0x44f865 terminates the whole sprite at a nonpositive page width.
@@ -10228,7 +10389,7 @@ static SceneViewportTransfer capture_scene_view_output(const CPU *cpu, SceneView
 {
     enum { VIEW_CAMERA_STATES = 0x004b91c4, CAMERA_STATE_BYTES = 124, CAMERA_POSITION = 0x44,
         VIEW_POSITION_COUNT = 0x0050ccec, VIEW_POSITIONS = 0x00e22820, VIEW_CURRENT = 0x004c7cdc };
-    const uint32_t *stack = at(cpu->esp, 17 * sizeof(*stack));
+    const uint32_t *stack = look(cpu->esp, 17 * sizeof(*stack));
     if (!stack || stack[5] != WORLD_VIEW_RETURN || stack[9] != WORLD_WRAPPER_RETURN
         || stack[WORLD_HANDOFF_STACK_BYTES / sizeof(*stack)] != HUD_END) return VIEW_TRANSFER_STACK;
     const unsigned view = stack[10];
@@ -10248,7 +10409,7 @@ static SceneViewportTransfer capture_scene_view_output(const CPU *cpu, SceneView
     if (!states || states > UINT32_MAX - CAMERA_POSITION - sizeof(output->camera_position)
         || camera > (UINT32_MAX - states - CAMERA_POSITION - sizeof(output->camera_position)) / CAMERA_STATE_BYTES)
         return VIEW_TRANSFER_CAMERA;
-    const void *input = at(states + camera * CAMERA_STATE_BYTES + CAMERA_POSITION, sizeof(output->camera_position));
+    const void *input = look(states + camera * CAMERA_STATE_BYTES + CAMERA_POSITION, sizeof(output->camera_position));
     output->positions = at(VIEW_POSITIONS, sizeof(output->camera_position));
     output->count = at(VIEW_POSITION_COUNT, sizeof(*output->count));
     output->current_viewport = at(VIEW_CURRENT, sizeof(*output->current_viewport));
@@ -10526,6 +10687,9 @@ static void note_image_gate(const char *gate)
 bool race_tick_image_begin(RaceTickBridge bridge, RaceTickDraw draw, void *user, uint32_t *resume)
 {
     enum { TEXT_ONE = 0x0050c750, TEXT_TWO = 0x0050c758, DOTS = 0x0050c764, DIRTY_RECTS = 0x0050cd10, RNG = 0x0050cb7c };
+    race_tick_handoff_mark(HANDOFF_BEGIN);
+    const bool sampled = handoff.on;
+    handoff.on = false;  // CPU1 draws this picture if one of the conditions below fails
     const unsigned frame = race_tick_boonta_frame(), load = race_drive_load_count();
     // Before the start as soon as the game and the port have drawn the course a few times on CPU1 (09.99).
     const bool before_start = race_drive_before_start();
@@ -10543,10 +10707,10 @@ bool race_tick_image_begin(RaceTickBridge bridge, RaceTickDraw draw, void *user,
     }
     uint32_t stack, caller;
     bool draws_texts = false;
-    const char *const gate = uc_reg_read(guest, UC_X86_REG_ESP, &stack) != UC_ERR_OK
-        || uc_mem_read(guest, stack, &caller, sizeof(caller)) != UC_ERR_OK || caller != HUD_END ? "caller"
-        : image_picture_gate(&draws_texts) ? image_picture_gate(&draws_texts)
-        : !scene_hud_sprite_materials_resident(true) ? "sprites" : NULL;
+    const char *gate = uc_reg_read(guest, UC_X86_REG_ESP, &stack) != UC_ERR_OK
+        || uc_mem_read(guest, stack, &caller, sizeof(caller)) != UC_ERR_OK || caller != HUD_END ? "caller" : NULL;
+    if (!gate) gate = image_picture_gate(&draws_texts);
+    if (!gate && !scene_hud_sprite_materials_resident(true)) gate = "sprites";
     if (gate) {
         ++scene_dispatch.image_gate;
         note_image_gate(gate);
@@ -10557,6 +10721,7 @@ bool race_tick_image_begin(RaceTickBridge bridge, RaceTickDraw draw, void *user,
         return false;
     }
     const uint64_t capture = sceKernelGetSystemTimeWide();
+    if (sampled) note_handoff_copy(capture);
     CORE1_STEP(CORE1_STEP_IMAGE_BEGIN);
     native_pages();
     if (menu) {
@@ -10674,7 +10839,8 @@ bool race_tick_image_begin(RaceTickBridge bridge, RaceTickDraw draw, void *user,
     scene_dispatch.image_prestart += before_start;
     if (before_start) scene_dispatch.image_prestart_load = load;
     race_tick_scene_scratch_live = true;
-    scene_dispatch.tail_capture_us = sceKernelGetSystemTimeWide() - capture;
+    handoff.copied = sceKernelGetSystemTimeWide();
+    scene_dispatch.tail_capture_us = handoff.copied - capture;
     atomic_store_explicit(&scene_dispatch.tail_inflight, true, memory_order_release);
     if (sceKernelSignalSema(scene_dispatch.ready, 1) < 0) return false;
     ++scene_dispatch.tail_submitted;
@@ -10794,6 +10960,7 @@ bool race_tick_scene_tail_join(void)
             fputs("frame_image_error=too_many_changes\n", report);
             scene_dispatch.image_disabled = true;
         }
+        race_tick_handoff_mark(HANDOFF_CHANGES);
         ++scene_dispatch.image_completed;
         if (menu_image.job) {
             // 10.35: a menu picture. Its stops (a mesh to convert, a texture to load, a call CPU2 must not make) are part of the menu
@@ -10832,6 +10999,7 @@ bool race_tick_scene_tail_join(void)
         }
     }
     const bool result = outer != RACE_SCENE_OUTER_FAILED && scene_dispatch.okay && apply_scene_texture_touches();
+    race_tick_handoff_mark(HANDOFF_TOUCHES);
     if (scene_dispatch.world_next_tick_start) {
         world_renderer_tick_at(true, scene_dispatch.world_next_tick_start);
         if (scene_dispatch.world_next_tick_end) world_renderer_tick_at(false, scene_dispatch.world_next_tick_end);
@@ -10979,6 +11147,19 @@ static void close_scene_dispatch(void)
 static bool menu_direct_begin(void);
 #endif
 
+#if VITA_GOG_RACE_PLAY
+static bool keep_code_cache(uint32_t *blocks)
+{
+    const uint32_t translated = unicorn_vita_profile.translate.calls;
+    if (unicorn_vita_profile.cache_flushes != code_cache.flushes) code_cache.base = code_cache.last;
+    code_cache.last = translated;
+    *blocks = translated - code_cache.base;
+    if (race_drive_keep_jit() && *blocks < CODE_CACHE_BLOCKS && !unicorn_ledger_marked()) return true;
+    code_cache.base = translated;
+    return false;
+}
+#endif
+
 static bool race_tick_run_from(RaceRegion region, uint32_t entry_override,
     RaceTickBridge bridge, RaceTickDraw draw, void *user, uint32_t *resume)
 {
@@ -11006,7 +11187,7 @@ static bool race_tick_run_from(RaceRegion region, uint32_t entry_override,
         uint32_t stack;
         if (uc_reg_read(guest, UC_X86_REG_ESP, &stack) != UC_ERR_OK
             || uc_mem_read(guest, stack, resume, sizeof(*resume)) != UC_ERR_OK
-            || *resume < 0x00401000 || *resume >= 0x004b2000) return false;
+            || *resume < 0x401000 || *resume >= 0x004b2000) return false;
     }
 #if VITA_GOG_RACE_LIST
     if (outer_opaque || outer_alpha) {
@@ -11028,6 +11209,7 @@ static bool race_tick_run_from(RaceRegion region, uint32_t entry_override,
 #endif
     arm_execution()->running = true;
 #if VITA_GOG_RACE_PLAY
+    region_now = region;
     if (frame_image_tracking) {
         // Outside this race the image is worthless: never write its pages back then. 10.35: the same for a menu page.
         const bool menu_owner = menu_image.context && menu_race && menu_image.screen == hangar_screen;
@@ -11039,7 +11221,9 @@ static bool race_tick_run_from(RaceRegion region, uint32_t entry_override,
 #endif
 #if VITA_GOG_RACE_PLAY
     const bool preceding_flow = race_tick_flow_fast;
-    race_tick_flow_fast |= hangar_native;
+    if (region == RACE_REGION_TICK) load_ticks = 0;
+    race_tick_flow_fast |= hangar_native
+        || (region == RACE_REGION_LOAD && (load_sites[load_site].blocks || load_sites[load_site].tick));
     const bool viewport = region == RACE_REGION_HUD || region == RACE_REGION_SCENE;
     const bool menu_direct = (viewport || animation || prelude || tree || region == RACE_REGION_LIST)
         && !armed && hangar_native && race_drive_menu_renderer();
@@ -11132,10 +11316,8 @@ static bool race_tick_run_from(RaceRegion region, uint32_t entry_override,
     if (preflight_load) {
         if (result) prerelease_spline_load = preflight_load;
         fprintf(report, "race_early_tick load=%u elapsed_us=%" PRIu64 " complete=%u"
-            " branch_group=%u branch_mesh=%u children=%u spline_path0=%u\n", preflight_load,
-            sceKernelGetSystemTimeWide() - preflight_start, result,
-            collision_branches[COLLISION_BRANCH_GROUP].verified, collision_branches[COLLISION_BRANCH_MESH].verified,
-            collision_child_checks, spline_checked[spline_variant][0]);
+            " spline_path0=%u\n", preflight_load,
+            sceKernelGetSystemTimeWide() - preflight_start, result, spline_checked[spline_variant][0]);
         initial_tick_preflight = false;
     }
     if (span_start) render_thread_producer_span(producer_trace, span, span_start);
@@ -11185,6 +11367,7 @@ static bool race_tick_run_from(RaceRegion region, uint32_t entry_override,
     wide_mesh_transform = preceding_wide;
     race_tick_inline_memory = false;
     load_region = false;
+    region_now = RACE_REGION_NONE;
 #endif
     arm_execution()->running = false;
 #if VITA_GOG_RACE_PLAY
@@ -11199,12 +11382,17 @@ static bool race_tick_run_from(RaceRegion region, uint32_t entry_override,
         // bridge used the stale await as its end and ran the whole menu on x86 (point 9, 08.84–08.87).
         race_native_fibers_reset();
 #endif
-        // Drop translated stops from bounded ARM-to-guest calls before
-        // resuming the original dispatcher at the race transition.
-        const bool keep = race_drive_postrace_noflush();
+        // Until 11.42 the code cache of the emulator was emptied here, against the stops that bounded calls leave in the translated
+        // code, and every load translated 4000 to 6300 blocks again (1.2 to 2.1 s). Unicorn removes the stop itself after each call
+        // (qemu/softmmu/cpus.c, uc_exit_invalidate_iter), but for one at the start of a page (execute_guest_range_inner does that now).
+        // Marker jit-flush-race: as until 11.42.
+        uint32_t blocks;
+        const bool keep = keep_code_cache(&blocks);
         const uc_err flush = keep ? UC_ERR_OK : race_view_guest_flush(guest);
+        code_cache.flushes = unicorn_vita_profile.cache_flushes;
         transition_bridges = race_drive_transition_trace() ? 200 : 0;
-        fprintf(report, "race_transition mode=guest pc=%08" PRIx32 " cache_flush=%d kept=%u\n", *resume, (int)flush, keep);
+        fprintf(report, "race_transition mode=guest pc=%08" PRIx32 " cache_flush=%d kept=%u jit_blocks=%" PRIu32 " jit_flushes=%" PRIu32
+            " jit_full=%" PRIu32 "\n", *resume, (int)flush, keep, blocks, unicorn_vita_profile.cache_flushes, unicorn_vita_profile.cache_full);
         fflush(report);
         return flush == UC_ERR_OK;
     }
@@ -11419,8 +11607,9 @@ static void worker_begin_job(void)
 static void worker_report(void)
 {
     report_menu_image();  // 10.35: the last menu page of the session
-    fprintf(report, "scene_parallel_worker native=%u page_builds=%u special_overflow=%u\n",
-        worker_native, worker_page_builds, worker_special_overflow);
+    fprintf(report, "scene_parallel_worker native=%u page_builds=%u special_overflow=%u host_calls=%" PRIu64 "\n",
+        worker_native, worker_page_builds, worker_special_overflow, worker_host_calls);
+    vertex_report();
     if (scene_dispatch.image_requested) {
         fprintf(report, "frame_image_gates");
         for (unsigned i = 0; i <= sizeof(image_gate_names) / sizeof(*image_gate_names); ++i)
@@ -11438,6 +11627,7 @@ static void worker_report(void)
                 image_stops[i].esp, image_stops[i].caller);
         report_image_traces();
         report_image_pace();
+        report_handoff();
         core3_helper_report(report);
         report_image_check();
 #if RACE_WORKER_SAMPLES
@@ -11656,6 +11846,194 @@ uint32_t race_worker_site(void *state, uint32_t address)
     return c->eip;
 }
 
+#if VITA_GOG_RACE_PLAY
+// ---- vertex colours and vertex light in C (11.46, vertex_light.c) ------------------
+//
+// rdModel3Mesh_ApplySwrModelColors writes the colours of every mesh of a picture to two arrays, rdLight_CalcVertexIntensities then
+// lights the second one. Both only leave these arrays; their one caller overwrites eax, ecx and edx. Every 61st call runs in the
+// translation as well and is compared word for word (race_worker_leave). A difference is counted, and the C stays off from then on.
+enum { VERTEX_COLORS, VERTEX_LIGHTING, VERTEX_KINDS, VERTEX_CHECK_EVERY = 61, LIGHT_VERTICES = 0x490550 };
+static struct {
+    uint32_t calls, vertices, declined, checked, wrong;
+    bool off;
+} vertex_counts[VERTEX_KINDS];
+static struct {
+    uint32_t count, out[2];  // guest addresses of the arrays, the second may be 0
+    float values[VERTEX_LIGHT_MOST][4];
+} vertex_check;
+
+static bool vertex_state(const CPU *c)
+{
+    return !c->fpu_valid && !c->fpu_top && (hook_execution()->x87_control & 0x0f00) == 0x0200;
+}
+
+// The kind's result: into the game's arrays, or every 61st time into vertex_check. As race_worker_enter: 1 done, 2 compare.
+static unsigned vertex_done(CPU *c, unsigned kind, uint32_t count, bool check)
+{
+    ++vertex_counts[kind].calls;
+    vertex_counts[kind].vertices += count;
+    if (check) return 2;
+    race_tick_ret(c, 0);
+    return 1;
+}
+
+static unsigned worker_vertex_colors(CPU *c)
+{
+    enum { COLORS = 0x54, LIGHT = 0x58, COUNT = 0x74, MODE = 0x88, HEADER = 0x8c, TINT_RGB = 1, TINT_ALPHA = 2, VERTEX_ALPHA = 4,
+        RAW_VERTICES = 0x34, FLAT = 0x11, MATERIAL_TINT = 0xc, TINT_BYTES = 0x22 };
+    if (worker_colors_off || vertex_counts[VERTEX_COLORS].off || !vertex_state(c)) return 0;
+    const uint32_t raw = rd32(c->esp + 8), material = rd32(raw);
+    const uint32_t *const mesh = look(rd32(c->esp + 4), HEADER);
+    if (!mesh) return 0;
+    const uint32_t count = mesh[COUNT / 4], mode = mesh[MODE / 4], colors = mesh[COLORS / 4], light = mesh[LIGHT / 4];
+    if (!material || !count) return vertex_done(c, VERTEX_COLORS, 0, false);
+    const uint32_t tint_address = rd32(material + MATERIAL_TINT);
+    const bool alpha = (mode & VERTEX_ALPHA) != 0, flat = alpha || (rd32(material) & FLAT);
+    const size_t bytes = count * sizeof(float[4]);
+    const uint8_t *const vertices = flat && !alpha ? NULL : look(rd32(raw + RAW_VERTICES), count * SWR_VERTEX_BYTES);
+    const uint8_t *const rgba = tint_address && (mode & (TINT_RGB | TINT_ALPHA)) ? look(tint_address + TINT_BYTES, 4) : NULL;
+    if (count > VERTEX_LIGHT_MOST || (!vertices && !(flat && !alpha)) || (!rgba && tint_address && (mode & (TINT_RGB | TINT_ALPHA)))
+        || ((colors | light) & 3)) {
+        ++vertex_counts[VERTEX_COLORS].declined;
+        return 0;
+    }
+    float tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    for (unsigned i = 0; rgba && i < 4; ++i)
+        if (mode & (i == 3 ? TINT_ALPHA : TINT_RGB)) tint[i] = vertex_tint(rgba[i]);
+    const bool check = vertex_counts[VERTEX_COLORS].calls % VERTEX_CHECK_EVERY == 0;
+    float (*const out)[4] = check ? vertex_check.values : at(colors, bytes);
+    float (*const second)[4] = check || light == colors ? out : at(light, bytes);
+    if (!out || !second) {
+        ++vertex_counts[VERTEX_COLORS].declined;
+        return 0;
+    }
+    vertex_colors(vertices, count, tint, flat, alpha, out, second);
+    if (check) vertex_check.count = count, vertex_check.out[0] = colors, vertex_check.out[1] = light;
+    return vertex_done(c, VERTEX_COLORS, count, check);
+}
+
+static unsigned worker_vertex_light(CPU *c)
+{
+    enum { CAMERA = 0xdf7f2c, AMBIENT = 0x5c, LIGHT_BYTES = 0x2c };
+    if (worker_light_off || vertex_counts[VERTEX_LIGHTING].off || !vertex_state(c)) return 0;
+    // Lights, vectors, their count, normals, points, colours, out, count, falloff.
+    const uint32_t *const a = look(c->esp + 4, 9 * sizeof(uint32_t));
+    if (!a) return 0;
+    const uint32_t light_count = a[2], count = a[7], colors = a[5], light = a[6];
+    if ((int32_t)count <= 0) return vertex_done(c, VERTEX_LIGHTING, 0, false);
+    VertexLight in = {.count = count, .light_count = light_count};
+    bool ready = count <= VERTEX_LIGHT_MOST && light_count <= VERTEX_LIGHTS_MOST && colors != light
+        && !((a[1] | a[3] | a[4] | colors | light) & 3);
+    if (ready) {
+        const float *const ambient = look(rd32(CAMERA) + AMBIENT, sizeof(in.ambient));
+        in.normals = look(a[3], count * sizeof(*in.normals));
+        in.points = look(a[4], count * sizeof(*in.points));
+        in.colors = look(colors, count * sizeof(*in.colors));
+        in.vectors = light_count ? look(a[1], light_count * sizeof(*in.vectors)) : NULL;
+        ready = ambient && in.normals && in.points && in.colors && (in.vectors || !light_count);
+        if (ready) memcpy(in.ambient, ambient, sizeof(in.ambient));
+        memcpy(&in.falloff, &a[8], sizeof(in.falloff));
+        for (uint32_t i = 0; ready && i < light_count; ++i) ready = (in.lights[i] = look(rd32(a[0] + 4 * i), LIGHT_BYTES)) != NULL;
+    }
+    const bool check = vertex_counts[VERTEX_LIGHTING].calls % VERTEX_CHECK_EVERY == 0;
+    float (*const out)[4] = !ready ? NULL : check ? vertex_check.values : at(light, count * sizeof(*out));
+    if (!out) {
+        ++vertex_counts[VERTEX_LIGHTING].declined;
+        return 0;
+    }
+    vertex_light(&in, out);
+    if (check) vertex_check.count = count, vertex_check.out[0] = light, vertex_check.out[1] = 0;
+    return vertex_done(c, VERTEX_LIGHTING, count, check);
+}
+
+// The translation has run: its arrays against the C.
+static void vertex_compare(unsigned kind)
+{
+    const size_t bytes = vertex_check.count * sizeof(*vertex_check.values);
+    ++vertex_counts[kind].checked;
+    for (unsigned i = 0; i < 2; ++i) {
+        const void *const theirs = vertex_check.out[i] ? look(vertex_check.out[i], bytes) : NULL;
+        if (!theirs || !memcmp(theirs, vertex_check.values, bytes)) continue;
+        ++vertex_counts[kind].wrong;
+        vertex_counts[kind].off = true;
+    }
+}
+
+static void vertex_report(void)
+{
+    static const char *const names[VERTEX_KINDS] = {"colors", "light"};
+    const bool marker[VERTEX_KINDS] = {worker_colors_off, worker_light_off};
+    for (unsigned i = 0; i < VERTEX_KINDS; ++i)
+        fprintf(report, "worker_vertex_%s path=%s calls=%" PRIu32 " vertices=%" PRIu32 " declined=%" PRIu32 " checked=%" PRIu32
+            " wrong=%" PRIu32 "\n", names[i], marker[i] ? "old" : vertex_counts[i].off ? "stopped" : "c", vertex_counts[i].calls,
+            vertex_counts[i].vertices, vertex_counts[i].declined, vertex_counts[i].checked, vertex_counts[i].wrong);
+}
+#else
+static void vertex_report(void) {}
+#endif
+
+// 11.50, marker scene-node-counters: the nodes CPU2 visits in the scene tree (rdModel_AddNodeToScene), by type, for the plan of a tree
+// walk in C. One line for every 64 pictures with the sums of these pictures.
+enum { NODE_KINDS = 8, NODE_PICTURES = 64 };
+static const struct {
+    uint32_t type;
+    const char *name;
+} node_kinds[NODE_KINDS] = {{0x3064, "mesh_groups"}, {0x5064, "groups"}, {0x5065, "selectors"}, {0x5066, "lods"},
+    {0xd064, "transforms"}, {0xd065, "pivots"}, {0xd066, "computed"}, {0, "others"}};
+static struct {
+    unsigned pictures, visits, adopted, hidden, meshes, children, empty_children, hidden_children, most, picture, kinds[NODE_KINDS];
+} node_sums;
+
+static bool node_shown(uint32_t node, uint32_t exact, uint32_t any)
+{
+    const uint32_t flags = rd32(node + 4);
+    return (flags & exact) == exact && (flags & any);
+}
+
+static void count_scene_node(uint32_t node, bool adopted)
+{
+    enum { VIEWPORT = 0xe67c04 };
+    ++node_sums.visits;
+    ++node_sums.picture;
+    if (adopted) {
+        ++node_sums.adopted;
+        return;
+    }
+    const uint32_t viewport = rd32(VIEWPORT);
+    if (!node || !viewport) return;
+    const uint32_t exact = rd32(viewport + 0x158), any = rd32(viewport + 0x15c), type = rd32(node);
+    if (!node_shown(node, exact, any)) {
+        ++node_sums.hidden;
+        return;
+    }
+    unsigned kind = 0;
+    while (kind < NODE_KINDS - 1 && node_kinds[kind].type != type) ++kind;
+    ++node_sums.kinds[kind];
+    if (type == 0x3064) node_sums.meshes += rd32(node + 0x14);
+    if (type != 0x5064) return;
+    const uint32_t count = rd32(node + 0x14), list = rd32(node + 0x18);
+    node_sums.children += count;
+    for (uint32_t i = 0; i < count && i < 4096; ++i) {
+        const uint32_t child = rd32(list + 4 * i);
+        if (!child) ++node_sums.empty_children;
+        else node_sums.hidden_children += !node_shown(child, exact, any);
+    }
+}
+
+static void count_scene_picture(void)
+{
+    if (!node_counters || !node_sums.picture) return;
+    if (node_sums.picture > node_sums.most) node_sums.most = node_sums.picture;
+    node_sums.picture = 0;
+    if (++node_sums.pictures < NODE_PICTURES) return;
+    fprintf(report, "scene_nodes frame=%u pictures=%u visits=%u most=%u adopted=%u hidden=%u", race_tick_boonta_frame(), node_sums.pictures,
+        node_sums.visits, node_sums.most, node_sums.adopted, node_sums.hidden);
+    for (unsigned i = 0; i < NODE_KINDS; ++i) fprintf(report, " %s=%u", node_kinds[i].name, node_sums.kinds[i]);
+    fprintf(report, " meshes=%u children=%u empty_children=%u hidden_children=%u\n", node_sums.meshes, node_sums.children,
+        node_sums.empty_children, node_sums.hidden_children);
+    memset(&node_sums, 0, sizeof(node_sums));
+}
+
 unsigned race_worker_enter(void *state, uint32_t address)
 {
     WORKER_SCOPE(WORKER_AT_HOOK | address);
@@ -11669,6 +12047,7 @@ unsigned race_worker_enter(void *state, uint32_t address)
                 race_tick_ret(c, 0);
                 how = 1;
             }
+            if (__builtin_expect(node_counters, false) && hook_execution() == &view_execution) count_scene_node(root, how == 1);
             break;
         }
         case SCENE_CULL:
@@ -11709,6 +12088,10 @@ unsigned race_worker_enter(void *state, uint32_t address)
             // finishing on the old path (Scrapper's Run 10.65: 44 of 49 meshes per picture, ≈ 1 ms in lifted blocks).
             if (hook_execution() == &view_execution && scene_dispatch.hud_job && scene_dispatch.world_job
                 && scene_dispatch.native_world_mesh && native_world_mesh_step(c, hook_execution())) how = 1;
+            else if (address == RACE_SCENE_MESH_COLORS) how = worker_vertex_colors(c);
+            break;
+        case LIGHT_VERTICES:
+            how = worker_vertex_light(c);
             break;
         case 0x0042e150:
             // 10.67: swrText_DrawString, as the dispatcher (native_hud_text_step); otherwise the translation runs.
@@ -11727,6 +12110,28 @@ unsigned race_worker_enter(void *state, uint32_t address)
     return how;
 }
 
+// 11.46: a Direct3D call of a translation on CPU2, as the dispatcher runs it for a picture (scene_block): SetTexture, SetRenderState,
+// DrawIndexedPrimitive … about 150 per picture. The C below it runs on the stack of the fiber: at most ≈ 25 KB (static_track.c).
+bool race_worker_host_call(void *state, uint32_t target)
+{
+    enum { STACK_NEEDED = 40 * 1024 };
+    if (worker_draw_off || !race_worker_direct || !scene_dispatch.tail_job || !scene_dispatch.draw
+        || race_native_worker_stack_left() < STACK_NEEDED) return false;
+    WORKER_SCOPE(WORKER_AT_HOOK | target);
+#if RACE_WORKER_SAMPLES
+    count_visit(worker_visits, target);
+#endif
+    CPU *const c = state;
+    uint32_t result;
+    unsigned argument_bytes;
+    if (!scene_dispatch.draw(guest, scene_dispatch.user, target, c->esp, &result, &argument_bytes)) return false;
+    c->eax = result;
+    race_tick_ret(c, argument_bytes);
+    ++list_host_calls;
+    ++worker_host_calls;
+    return true;
+}
+
 void race_worker_leave(void *state, uint32_t address)
 {
     if (address == DRAW_MESH) world_cull_mesh_clip_end(guest);
@@ -11734,13 +12139,20 @@ void race_worker_leave(void *state, uint32_t address)
         const CPU *const c = worker_site_begin(state, address);
         world_cull_preview_verify(&menu_cull.trial, c->eax, race_tick_status(c), c->esp == menu_cull.stack + 4 && !c->fpu_valid);
     }
+#if VITA_GOG_RACE_PLAY
+    else if (address == RACE_SCENE_MESH_COLORS) vertex_compare(VERTEX_COLORS);
+    else if (address == LIGHT_VERTICES) vertex_compare(VERTEX_LIGHTING);
+#endif
 }
 #else
 bool race_worker_direct, race_game_direct;
 static bool menu_direct_begin(void) { return false; }
 static bool worker_direct_allowed(void) { return false; }
+static void vertex_report(void) {}
+static void count_scene_picture(void) {}
 uint32_t race_worker_site(void *state, uint32_t address) { (void)state; return address; }
 unsigned race_worker_enter(void *state, uint32_t address) { (void)state; (void)address; return 0; }
+bool race_worker_host_call(void *state, uint32_t target) { (void)state; (void)target; return false; }
 void race_worker_leave(void *state, uint32_t address) { (void)state; (void)address; }
 #endif
 
@@ -11765,6 +12177,31 @@ static bool native_eligible(const RaceArmExecution *execution)
         && !(x87_native_exceptions && (execution->x87_sticky & FP_EXCEPTION_PENDING));
 }
 
+void race_tick_surface_memory(uint32_t start, size_t size, void *bytes)
+{
+    if (surface_memory_count == WIN32_DRAW_SURFACE_SLABS) return;
+    surface_memory[surface_memory_count].start = start;
+    surface_memory[surface_memory_count].size = (uint32_t)size;
+    surface_memory[surface_memory_count++].bytes = bytes;
+    if (native_page_count != ~0u) race_native_map(start, (uint32_t)size, bytes);
+}
+
+// One page that only the port writes. Until 11.42 the translations read it through uc_mem_read, twice for each call of a method.
+void race_tick_method_page(uint32_t start, void *bytes)
+{
+    if (method_page_count == METHOD_PAGES) return;
+    method_pages[method_page_count].start = start;
+    method_pages[method_page_count++].bytes = bytes;
+    if (native_page_count != ~0u) race_native_map_read(start, 4096, bytes);
+}
+
+static void native_host_pages(void)
+{
+    for (unsigned i = 0; i < surface_memory_count; ++i)
+        race_native_map(surface_memory[i].start, surface_memory[i].size, surface_memory[i].bytes);
+    for (unsigned i = 0; i < method_page_count; ++i) race_native_map_read(method_pages[i].start, 4096, method_pages[i].bytes);
+}
+
 static void native_pages(void)
 {
     if (native_page_count == shared_count && native_page_draw == draw_page) return;
@@ -11784,8 +12221,10 @@ static void native_pages(void)
         race_native_reset_pages();
         for (unsigned i = 0; i < shared_count; ++i)
             if (&shared[i] != draw_page) race_native_map(shared[i].start, shared[i].size, shared[i].bytes);
+        native_host_pages();
         ++native_page_rebuilds;
     }
+    if (draw_page && direct_draw_page && !port_paths_benchmark) race_native_map_read(draw_page->start, draw_page->size, draw_page->bytes);
     native_page_us += sceKernelGetSystemTimeWide() - began;
     native_page_count = shared_count;
     native_page_draw = draw_page;

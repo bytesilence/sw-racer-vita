@@ -1,4 +1,7 @@
 #include "win32_audio.h"
+#if VITA_GOG_RACE_PLAY && VITA_GOG_NATIVE
+#include "race_tick.h"
+#endif
 #include "thread_load.h"
 #include "vita_audio.h"
 
@@ -485,8 +488,63 @@ static uint32_t source_call(uc_engine *uc, unsigned slot, const uint32_t *a)
     }
 }
 
+#if VITA_GOG_RACE_PLAY && VITA_GOG_NATIVE
+// 11.43: what the game calls in every picture for each sounding channel (swrSound_Update, the tick), about 15 calls. Until 11.42 each
+// took 25 to 40 us: the mutex is a kernel object that the mixer holds for a whole block, and the arguments went through the engine.
+// These calls read or set single words of a voice. The game thread alone writes them, but for `playing`, which the mixer clears; the mixer
+// takes each word once per block, so a block may mix the new left level with the old right one, as with two blocks. No mutex then.
+// False: anything unusual, the old way answers. Marker audio-calls-old: the old way always.
+static bool calls_old;
+static unsigned quick_calls, slow_calls;
+
+static bool quick_call(uint32_t pc, uint32_t sp, uint32_t *result, unsigned *argument_bytes)
+{
+    enum { SOURCE_THUNKS = WIN32_AUDIO_THUNKS + SOURCE * SLOTS * STRIDE, END_FRAME = WIN32_AUDIO_THUNKS + (DEVICE * SLOTS + 13) * STRIDE };
+    const uint32_t *const frame = race_tick_mapped_read(sp, 4 * sizeof(*frame));  // return address, object, arguments
+    if (!frame || (sp & 3) || pc % STRIDE) return false;
+    if (pc == END_FRAME) {
+        if (frame[1] != DEVICE_OBJECT) return false;
+        *result = OK;
+        *argument_bytes = method_args[DEVICE][13] * sizeof(*frame);
+        return true;
+    }
+    const unsigned slot = (pc - SOURCE_THUNKS) / STRIDE;
+    VitaAudioVoice *const voice = pc >= SOURCE_THUNKS ? voice_at(frame[1]) : NULL;
+    if (!voice) return false;
+    const uint32_t argument = frame[2];
+    uint32_t *out;
+    switch (slot) {
+    case 40: voice->gain = clip(as_float(argument), 0, 2); break;
+    case 42: voice->pitch = clip(as_float(argument), 0.125f, 4); set_step(voice); break;
+    case 53: case 56:
+        if (!argument || (argument & 3) || !(out = race_tick_mapped_write(argument, sizeof(*out)))) return false;
+        *out = slot == 53 ? voice->render_mode
+            : __atomic_load_n(&voice->playing, __ATOMIC_RELAXED) && voice->buffer && !voice->buffer->failed;
+        break;
+    case 57: {
+        const float *const values = argument == 2 && !(frame[3] & 3) ? race_tick_mapped_read(frame[3], 2 * sizeof(*values)) : NULL;
+        if (!values) return false;
+        voice->pan_left = clip(values[0], 0, 1);
+        voice->pan_right = clip(values[1], 0, 1);
+        break;
+    }
+    default: return false;
+    }
+    *result = OK;
+    *argument_bytes = method_args[SOURCE][slot] * sizeof(*frame);
+    return true;
+}
+#endif
+
 bool win32_audio_call(uc_engine *uc, uint32_t pc, uint32_t sp, uint32_t *result, unsigned *argument_bytes)
 {
+#if VITA_GOG_RACE_PLAY && VITA_GOG_NATIVE
+    if (!calls_old && quick_call(pc, sp, result, argument_bytes)) {
+        ++quick_calls;
+        return true;
+    }
+    ++slow_calls;
+#endif
     const uint32_t offset = pc - WIN32_AUDIO_THUNKS;
     if (offset % STRIDE || offset >= INTERFACES * SLOTS * STRIDE) return false;
     const unsigned interface = offset / (SLOTS * STRIDE), slot = (offset / STRIDE) % SLOTS;
@@ -539,9 +597,10 @@ bool win32_audio_install(uc_engine *uc, FILE *log)
         }
     }
     uc_hook hook;
+    static uint8_t objects[PAGE] __attribute__((aligned(PAGE)));
     if (uc_mem_read(uc, 0x004ae158, listener_iid, sizeof(listener_iid)) != UC_ERR_OK
         || uc_mem_map(uc, WIN32_AUDIO_THUNKS, PAGE, UC_PROT_READ | UC_PROT_EXEC) != UC_ERR_OK
-        || uc_mem_map(uc, OBJECTS, PAGE, UC_PROT_READ) != UC_ERR_OK
+        || uc_mem_map_ptr(uc, OBJECTS, PAGE, UC_PROT_READ, objects) != UC_ERR_OK
         || uc_mem_map(uc, SCRATCH, SCRATCH_BYTES, UC_PROT_READ | UC_PROT_WRITE) != UC_ERR_OK
         || uc_mem_write(uc, WIN32_AUDIO_THUNKS, code, sizeof(code)) != UC_ERR_OK
         || uc_mem_write(uc, OBJECTS, tables, sizeof(tables)) != UC_ERR_OK
@@ -550,6 +609,11 @@ bool win32_audio_install(uc_engine *uc, FILE *log)
     for (unsigned i = 0; i < VITA_AUDIO_VOICES; ++i) {
         if (!write_word(uc, SOURCE_OBJECTS + i * OBJECT_STRIDE, OBJECTS + SOURCE * SLOTS * sizeof(uint32_t))) return false;
     }
+#if VITA_GOG_RACE_PLAY && VITA_GOG_NATIVE
+    calls_old = sceIoRemove("ux0:/data/SW_RACER/audio-calls-old.txt") >= 0;
+    fprintf(log, "audio_calls=%s\n", calls_old ? "old" : "quick");
+    if (!calls_old) race_tick_method_page(OBJECTS, objects);
+#endif
     return uc_hook_add(uc, &hook, UC_HOOK_CODE, on_audio_call, NULL,
         WIN32_AUDIO_THUNKS, WIN32_AUDIO_THUNKS + sizeof(code) - 1) == UC_ERR_OK;
 }
@@ -623,4 +687,7 @@ void win32_audio_report(FILE *log, unsigned frame)
         " async_queued=%u async_ready=%u async_failed=%u async_max_us=%u async_hash=%08" PRIx32 " async_core_mask=0x%x\n",
         frame, allocations, play_count, loop_count, stream_count, stream_refills, unsupported_count,
         queued, ready, failed, max_us, hash, atomic_load_explicit(&voice_loader.observed_cores, memory_order_relaxed));
+#if VITA_GOG_RACE_PLAY && VITA_GOG_NATIVE
+    fprintf(log, "audio_calls frame=%u quick=%u slow=%u\n", frame, quick_calls, slow_calls);
+#endif
 }

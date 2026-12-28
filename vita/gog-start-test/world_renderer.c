@@ -415,6 +415,21 @@ static bool menu_models_on, menu_models_scene, menu_walk, menu_walk_in_pod, menu
 // models of the screen natively as on 3–8, the displayed pod by the same walk (its effect parts and lighting mode 1 parts stay with
 // the original as in the preview, 09.07/09.14); instead of the preview path (world_renderer_preview_begin) on that screen.
 static bool menu_models_racer;
+// 11.39 (Punkt 27/44): three more parts of the menu scenes natively, each with a marker for the way until 11.38.
+// Marker menu-room-original: a node that comes while a material assignment is pending (0x50c0cc, set by the text of the picture before)
+// stays with the original, see menu_models_node; that was the room of every screen (35 meshes on Buy Parts).
+// Marker menu-light-set-original: nodes with a light set of their own (setting 4) stay with the original, see walk_coarse_pod_node.
+// Marker menu-models-splash-off: the way into the vehicle selection (screen 18) without menu models.
+static bool menu_room_original, menu_light_set_original, menu_models_splash;
+// 11.39: rdCache_Flush (0x48dce0) opens the D3D scene only when the original's face list is not empty, and the native meshes of a menu
+// scene go out with its first draw. Until 11.38 the room was always in that list. menu_faces_after: the last picture of this screen
+// visit had faces after its scene (text, panels). Without them the first mesh group stays with the original (menu_models_node).
+// menu_draw_due: a menu scene has ended, its first draw has not come yet (menu_first_draw). menu_unopened: scenes left to the original
+// after a picture whose native meshes never got a draw.
+enum { MENU_UNOPENED_SCENES = 64 };
+static bool menu_faces_after, menu_draw_due;
+static uint32_t menu_end_faces, menu_end_flushed;
+static unsigned menu_unopened;
 // 11.30 (Punkt 44): marker menu-walk-timing: the walk's parts per scene (menu_models_timing; each part costs ≈ 1.8 µs per clock read);
 // marker menu-signature-fnv: the menu signature with the serial FNV hash of 10.56 instead of the NEON lanes (same use: a signature is
 // only ever compared with one of the same function).
@@ -460,6 +475,8 @@ static struct {
     uint64_t frame_us, scene_us, walk_us, light_us, last_begin;
     uint64_t sig_us, retain_us, stage_us, flush_us;  // 11.30, marker menu-walk-timing (menu_models_timing)
     unsigned stage_calls, sig_words, relight_queued;  // relight_queued: 11.31, on the helper
+    unsigned pending_nodes, light_sets_walked, kept_nodes;  // 11.39, see menu_models_node and walk_coarse_pod_node
+    unsigned wide_nodes;  // 11.41, see menu_models_node
     const char *reject_reason;
 } menu_stats;
 // 09.04 diagnostic (marker preview-trace): what a native preview pod in the vehicle selection needs (point 10).
@@ -593,7 +610,7 @@ static unsigned order_flush_reason;
 // at staging, takes the cache position when that node is drawn (rdModel3_DrawMesh), and is drawn before the first
 // cache batch holding a face from there on (marker pod-order-early: with the other native content, as up to 08.67).
 enum {
-    CACHE_FLUSHED = 0x00deb0e8, CACHE_XYZ_USED = 0x00deb0f0, CACHE_XYZ_REF = 0x005430c4,
+    CACHE_FLUSHED = 0x00deb0e8, CACHE_FACES = 0x006930c8, CACHE_XYZ_USED = 0x00deb0f0, CACHE_XYZ_REF = 0x005430c4,
     CACHE_XYZ_POOL = 0x009630d0, CACHE_XYZ_LIMIT = 0x14000, GOG_CACHE_VERTICES = 0x00b6b0e8, PLAYER_ORDER_GROUPS = 16,
     SCENE_INSTANCE = 0x0050c6b0, SCENE_MODEL_NODES = 0x74, SCENE_NODES = 0x78, SCENE_NODE_BYTES = 0x124,
     SCENE_NODE_LIMIT = 6000,
@@ -1398,6 +1415,13 @@ void world_renderer_install(uc_engine *uc, Win32Draw *renderer)
     fprintf(report, "world_menu_models=%s\n", menu_models_on ? "on" : "off");
     menu_models_racer = menu_models_on && !racer_off;
     fprintf(report, "world_menu_models_racer=%s\n", menu_models_racer ? "on" : "off");
+    menu_room_original = sceIoRemove("ux0:/data/SW_RACER/menu-room-original.txt") >= 0;
+    menu_light_set_original = sceIoRemove("ux0:/data/SW_RACER/menu-light-set-original.txt") >= 0;
+    const bool splash_off = sceIoRemove("ux0:/data/SW_RACER/menu-models-splash-off.txt") >= 0;
+    menu_models_splash = menu_models_on && !splash_off;
+    fprintf(report, "world_menu_room=%s world_menu_light_set=%s world_menu_models_splash=%s\n",
+        menu_room_original ? "original" : "native", menu_light_set_original ? "original" : "native",
+        menu_models_splash ? "on" : "off");
     menu_walk_timing = sceIoRemove("ux0:/data/SW_RACER/menu-walk-timing.txt") >= 0;
     menu_light_helper = sceIoRemove("ux0:/data/SW_RACER/menu-light-sync.txt") < 0;
     fprintf(report, "world_menu_light=%s\n", menu_light_helper ? "helper" : "sync");
@@ -3360,7 +3384,7 @@ void world_renderer_begin(uint32_t viewport, unsigned load, float limit)
     native_order_node = UINT32_MAX;
     native_order_placed = false;
     coarse_overlay_before = coarse_overlay_after = coarse_order_trigger = 0;
-    coarse_hud_pass = false;
+    coarse_hud_pass = menu_draw_due = false;
     coarse_culled_actors = coarse_culled_draws = hybrid_fallbacks = 0;
     hybrid_player_stack = player_effect_stack = partial_pod_stack = player_parts_stack = 0;
     player_parts_roots = player_parts_meshes = player_parts_nested = player_parts_native_nodes = 0;
@@ -6519,8 +6543,8 @@ static void walk_coarse_pod_node(uint32_t address, const VitaMeshProjection *vie
 {
     WORKER_SCOPE(WORKER_IN_OPP_WALK + pod_scope_own);
     // 10.50: the menu walk takes whole scenes (more nodes, mesh groups up to 256 meshes: Watto's shop is one group of 78) and
-    // leaves nodes with settings for light set (4) to the original (rdModel_ApplyNodeSettings). 10.59: setting 1 only toggles the
-    // word at 0x50c6d0, which nothing in the EXE reads (five references: rdModel_ApplyNodeSettings 0x44c46a/0x44c477,
+    // left nodes with settings for light set (4) to the original (rdModel_ApplyNodeSettings; 11.39: see below). 10.59: setting 1 only
+    // toggles the word at 0x50c6d0, which nothing in the EXE reads (five references: rdModel_ApplyNodeSettings 0x44c46a/0x44c477,
     // rdModel_RevertNodeSettings 0x44c4cd/0x44c4da, a store at 0x44dd88). The upgrades put the right engine and fins of the
     // displayed pod below such a node; the vehicle selection and the race walk it as well.
     unsigned why = MENU_REASON_NODE_TYPE;
@@ -6540,9 +6564,16 @@ static void walk_coarse_pod_node(uint32_t address, const VitaMeshProjection *vie
         why = MENU_REASON_LIMIT;
         goto unsupported;
     }
+    // 11.39: setting 4 picks a light set for the meshes below (0x50c70c = 1), but rdModel_AddMeshGroupToScene takes it back for every
+    // mesh while the draw mode 0x50c530 is set (0x44ce0c: mesh +0x89 = 0), and swrObjHang_SetMenuState (0x454d40) sets it on every
+    // menu screen. rdModel3_DrawMesh (0x48f228) then lights the mesh with set 0 like all others. rdModel_RevertNodeSettings calls
+    // rdCamera_SetLights(0, 1) once more, which the scene start (0x44e092, 0x44e0ad) already did. So nothing is left of the setting.
     if (menu_walk && (node->settings & 0x04)) {
-        why = MENU_REASON_SETTINGS;
-        goto unsupported;
+        if (menu_light_set_original || !word(SCENE_DRAW_MODE)) {
+            why = MENU_REASON_SETTINGS;
+            goto unsupported;
+        }
+        ++menu_stats.light_sets_walked;
     }
     if (menu_walk && (node->settings & 0x01)) ++menu_stats.settings_walked;
     if (player && player_effect_part(address)) {
@@ -7681,7 +7712,8 @@ static void menu_models_report(void)
         " light_us=%.0f native=%.1f original=%.1f skipped_draws=%.1f skipped_nodes=%.1f whole_roots=%u walks=%u dropped=%u"
         " reused=%u reused_race=%u relight=%u relight_cached=%u stale=%u stale_geometry=%u stale_texture=%u stale_content=%u"
         " stale_twin=%u stale_busy=%u stale_limit=%u shared_dropped=%u shared_unskipped=%u shared=%u settings_walked=%.1f"
-        " flush_errors=%u abandoned=%u cache=%u/%u menu_entries=%u animated=%u generation=%u reasons=%s\n",
+        " flush_errors=%u abandoned=%u cache=%u/%u menu_entries=%u animated=%u generation=%u reasons=%s wide_nodes=%.1f"
+        " pending_nodes=%.1f light_sets=%.1f kept_nodes=%.1f\n",
         menu_models_screen, menu_stats.scenes, menu_stats.rejected, menu_stats.reject_reason ? menu_stats.reject_reason : "-",
         menu_stats.intervals ? (double)menu_stats.frame_us / menu_stats.intervals : 0.0, menu_stats.scene_us / scenes,
         menu_stats.walk_us / scenes, menu_stats.light_us / scenes, menu_stats.native / scenes,
@@ -7691,7 +7723,9 @@ static void menu_models_report(void)
         menu_stats.stale[MENU_STALE_TEXTURE], menu_stats.stale[MENU_STALE_CONTENT], menu_stats.stale[MENU_STALE_TWIN],
         menu_stats.stale_busy, menu_stats.stale_limit, menu_stats.shared_dropped, menu_stats.shared_unskipped,
         menu_stats.shared_noted, menu_stats.settings_walked / scenes, menu_stats.flush_errors, menu_stats.abandoned,
-        occupied, (unsigned)MAX_MESHES, menu_entries, animated, pod_generation, used ? reasons : "-");
+        occupied, (unsigned)MAX_MESHES, menu_entries, animated, pod_generation, used ? reasons : "-",
+        menu_stats.wide_nodes / scenes, menu_stats.pending_nodes / scenes, menu_stats.light_sets_walked / scenes,
+        menu_stats.kept_nodes / scenes);
     fprintf(report, "menu_light_async screen=%" PRId32 " queued=%.1f jobs=%u own=%u fallbacks=%u waits=%u overtaken=%u failed=%u checks=%u"
         " check_mismatches=%u\n", menu_models_screen, menu_stats.relight_queued / scenes, pod_light_stats.jobs, pod_light_stats.own_jobs,
         pod_light_stats.fallbacks, pod_light_stats.waits, pod_light_stats.overtaken, pod_light_stats.failed, pod_light_stats.checks,
@@ -7716,6 +7750,7 @@ static void menu_models_reject(const char *reason)
 {
     ++menu_stats.rejected;
     menu_stats.reject_reason = reason;
+    menu_stats.last_begin = 0;  // frame_us: only between two scenes on the new path
 }
 
 // Scene start of a menu screen (race_tick.c, after world_renderer_preview_begin).
@@ -7725,7 +7760,7 @@ bool world_renderer_menu_models_screen(int32_t screen)
 {
     return (menu_models_on
         && (screen == 3 || screen == 4 || screen == 5 || screen == 7 || screen == 8 || screen == 16 || screen == 17))
-        || (menu_models_racer && screen == 9);
+        || (menu_models_racer && screen == 9) || (menu_models_splash && screen == 18);
 }
 
 void world_renderer_menu_models_begin(uint32_t viewport, int32_t screen)
@@ -7741,9 +7776,12 @@ void world_renderer_menu_models_begin(uint32_t viewport, int32_t screen)
         menu_models_report();
         menu_models_screen = screen;
         memset(&menu_stats, 0, sizeof(menu_stats));
+        menu_faces_after = false;
+        menu_unopened = 0;
     }
     menu_models_scene = false;
     menu_walk_stack = 0;
+    if (menu_draw_due) menu_draw_due = menu_faces_after = false;  // the last picture had no draw after its scene
     const bool wanted = viewport && world_renderer_menu_models_screen(screen);
     if (!wanted) return;
     if (active || preview_scene) {
@@ -7753,6 +7791,12 @@ void world_renderer_menu_models_begin(uint32_t viewport, int32_t screen)
     if (native_mesh_count || coarse_pod_count) {
         // The previous scene's native meshes are still waiting for their draw (no D3D scene open at its end).
         menu_models_reject("pending");
+        if (!menu_room_original) menu_unopened = MENU_UNOPENED_SCENES;
+        return;
+    }
+    if (menu_unopened) {
+        --menu_unopened;
+        menu_models_reject("unopened");
         return;
     }
     const uint32_t current = word(CAMERA_REF);
@@ -7841,9 +7885,36 @@ static bool menu_models_node(uint32_t address, uint32_t stack)
         return true;
     }
     menu_walk_stack = 0;
+    if (!address) return false;
     // A pending material assignment (0x50c0cc) goes to the next mesh rdModel_AddMeshGroupToScene queues and is cleared there
-    // (0x44cd43, 0x44ce1c): while it is set, the original keeps queueing; the children come here again.
-    if (!address || word(0x0050c0cc)) return false;
+    // (0x44cd43, 0x44ce1c). Until 11.38 (now marker menu-room-original) the original kept queueing while it was set, and the text of
+    // the picture before always leaves it set: the first group of the scene, the room, never came to the walk. 11.39: an old value has
+    // no effect. The EXE has one store (0x432194), one read (0x44cd39) and one clear (0x44ce1c); the read and the clear are in the mesh
+    // loop of rdModel_AddMeshGroupToScene, which assigns the material of each mesh itself just before (0x44ccf5 or 0x44cd15).
+    // pending_nodes: nodes that came with the word set. With the marker they went to the original; without it they are walked (more
+    // of them than the old check refused, because a native room no longer clears the word).
+    if (word(0x0050c0cc)) {
+        ++menu_stats.pending_nodes;
+        if (menu_room_original) return false;
+    }
+    // 11.41: the root of the menu scene (0xe2a660, 151 children) has more children than a walk takes. The original goes into it, and its
+    // children come here as roots of their own. Until 11.38 the word above did that by chance. 11.39 walked the root, refused it for
+    // its size, and everything below counted as walked: the original drew the whole scene (Upgrades 12 instead of 22 fps).
+    Node spare_node;
+    const Node *node = mapped_span(address, sizeof(*node), &spare_node);
+    if (node && node->type != TRACK_GROUP && node->count > MAX_CHILDREN) {
+        ++menu_stats.wide_nodes;
+        return false;
+    }
+    // 11.39: no faces after the scene in the last picture (menu_faces_after): the original keeps the nodes up to its first mesh group,
+    // so that its face list is not empty. The scene's model starts with one node (0x44dd3b), a mesh group adds its own (0x44cbe1).
+    if (!menu_room_original && !menu_faces_after) {
+        const uint32_t instance = word(SCENE_INSTANCE);
+        if (instance && word(instance + SCENE_MODEL_NODES) <= 1) {
+            ++menu_stats.kept_nodes;
+            return false;
+        }
+    }
     const uint64_t began = sceKernelGetSystemTimeWide();
     const unsigned depth = word(SCENE_TRANSFORM_DEPTH);
     float placement[12];
@@ -7939,6 +8010,9 @@ static void menu_models_end(void)
     partial_native_count = 0;
     menu_trace_frame = false;
     menu_stats.scene_us += sceKernelGetSystemTimeWide() - menu_scene_started;
+    menu_end_faces = word(CACHE_FACES);
+    menu_end_flushed = word(CACHE_FLUSHED);
+    menu_draw_due = !menu_room_original;
     if (!coarse_pod_count || opaque_submitted || !draw) return;
     for (unsigned i = 0; i < WIN32_D3D_DEVICE_COUNT; ++i) {
         Win32Device3 *device = &draw->d3d_devices[i];
@@ -9040,7 +9114,8 @@ bool world_renderer_is_hud(void)
 
 bool world_renderer_hud_pending(void)
 {
-    return early_world_order && !active && coarse_hud_pass && !opaque_submitted
+    // 11.39: after a menu scene the first draw sends the native meshes (every draw tests depth), nothing has to wait for them.
+    return early_world_order && !menu_draw_due && !active && coarse_hud_pass && !opaque_submitted
         && (((coarse_track_replaced || cpu2_groups) && native_mesh_count) || coarse_pod_count);
 }
 
@@ -9260,9 +9335,19 @@ void world_renderer_scene_done(void)
     scene_end_generation = word(CACHE_FLUSHED);
 }
 
+// The first draw after a menu scene comes out of rdCache_Flush, which empties the face list only after sending it: is there more in it
+// than at the end of the scene?
+static void menu_first_draw(void)
+{
+    menu_draw_due = false;
+    const uint32_t faces = word(CACHE_FACES);
+    menu_faces_after = word(CACHE_FLUSHED) == menu_end_flushed ? faces > menu_end_faces : faces != 0;
+}
+
 bool world_renderer_before_draw(Win32Device3 *device, bool depth_test, bool depth_write, bool blend, uint32_t texture,
     uint32_t vertex_buffer)
 {
+    if (menu_draw_due && !active) menu_first_draw();
     if (preview_draw_lines && preview_draw_lines <= 200) {
         fprintf(report, "preview_draw n=%u active=%u scene=%u pods=%u submitted=%u test=%u write=%u blend=%u texture=%08"
             PRIx32 "\n", preview_draw_lines++, active, preview_scene, coarse_pod_count, opaque_submitted, depth_test,

@@ -70,8 +70,6 @@ bool race_drive_menu_outside(void);
 int32_t race_drive_menu_sample_screen(void);
 bool race_drive_boonta_live_enabled(void);
 bool race_drive_boonta_native_connection(void);
-bool race_drive_native_collision_tree(void);
-bool race_drive_native_collision_box(void);
 bool race_drive_profile_initial_tick_checks(void);
 bool race_drive_take_prerelease_tick(void);
 #if VITA_GOG_WORLD_CULL
@@ -82,7 +80,16 @@ void race_drive_world_view(uc_engine *uc, uint32_t viewport);
 bool race_drive_menu_tick_trial(void);
 bool race_drive_menu_tick_play(void);
 bool race_drive_load_islands(void);
-bool race_drive_postrace_noflush(void);
+bool race_drive_load_models(void);
+bool race_drive_load_tga(void);
+bool race_drive_load_scene(void);
+bool race_drive_load_free(void);
+bool race_drive_load_settings(void);
+bool race_drive_load_tick(void);
+bool race_drive_load_sampled(void);
+bool race_drive_keep_jit(void);                        // 11.43: the emulator keeps its translated code at a race transition
+bool race_drive_first_menu(void);                     // 11.43: the first menu picture after a load on the paths of the menu
+int32_t race_drive_first_menu_screen(uc_engine *uc);  // its screen; -1: a race runs or loads
 bool race_drive_transition_trace(void);
 bool race_drive_postrace_exit_ready(void);
 bool race_drive_menu_cursor_buttons(uint32_t *buttons);

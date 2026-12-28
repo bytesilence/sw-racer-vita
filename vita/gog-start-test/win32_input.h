@@ -45,6 +45,7 @@ typedef struct {
     bool race_active, catalog_probe_pad;
     bool menu_gui; // 10.26: the 2D menu gets directions as arrow keys (win32_window.c); the stick axes stay at rest
     uint8_t catalog_probe_lx;
+    unsigned stick_pushes; // 11.39: pushes of the stick a 3D menu got after they were over (win32_input.c, stick_push)
     uint32_t menu_probe_buttons; // 09.24: buttons a menu diagnosis presses, without the driving state of drive_override
 #endif
 #if VITA_GOG_AUTO_MENU_TEST
@@ -74,6 +75,7 @@ void win32_input_after_finish(bool after_finish);  // the cross button is the th
 void win32_input_capture(const SceCtrlData *pad);
 void win32_input_capture_stop(void);
 void win32_input_drop_presses(Win32Input *input);
+bool win32_input_keeps_stick(void);  // false: marker menu-stick-live
 uint32_t win32_input_menu_directions(uint32_t *held);  // D-pad buttons, also for the stick; the result: pressed since the last call
 #endif
 

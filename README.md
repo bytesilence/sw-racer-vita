@@ -1,193 +1,179 @@
 # Star Wars Episode I: Racer for PS Vita
 
-An unofficial PS Vita port of the Windows PC version of *Star Wars Episode I: Racer* (1999).
-It runs the original game executable from your own copy, with full widescreen at 960 × 544, the full draw distance of
-the PC version and a target of 30 fps in races.
+An unofficial PS Vita port of the Windows version of *Star Wars Episode I: Racer* (1999). It runs the original game from
+your own copy, in full widescreen (960 × 544), with the full draw distance of the PC version and 30 fps as the target
+in races.
 
-> **Status: beta (0.9.0-beta.1).** The game is fully playable, but some screens are still slow and a few graphics bugs
-> are known (see [Known issues](#known-issues)). Bug reports are welcome.
+> **Beta (0.9.0-beta.2).** The game is playable from start to finish in single player. Some screens are still slow and a
+> few graphics bugs are known. Bug reports are welcome.
 
 > **Made with AI.** The code, the tools and this README were written with AI coding assistants: first OpenAI Codex,
 > then Claude by Anthropic. The maintainer directed the work, decided what goes in and tested it on real PS Vita
 > hardware throughout.
 
-**No game files are included, and there is no ready-made VPK.** You build the VPK yourself from your own copy of the game
-(GOG version). A script does all of it in one command, see [Building the VPK](#building-the-vpk).
+**No game files and no ready-made VPK are included.** One command builds the VPK from your own copy of the game (GOG
+version).
 
-## Contents
+[What's new](#whats-new-in-090-beta2) · [Requirements](#requirements) · [Building](#building-the-vpk) ·
+[Installation](#installation-on-the-vita) · [Updating](#updating) · [Controls](#controls) ·
+[Known issues](#known-issues) · [Milestones](#milestones) · [Reporting bugs](#reporting-bugs) ·
+[How it works](#how-it-works) · [License](#license)
 
-- [Requirements](#requirements)
-- [Building the VPK](#building-the-vpk)
-- [Installation on the Vita](#installation-on-the-vita)
-- [Controls](#controls)
-- [Saves and logs](#saves-and-logs)
-- [Performance](#performance)
-- [Known issues](#known-issues)
-- [What's next](#whats-next)
-- [Reporting bugs](#reporting-bugs)
-- [How it works](#how-it-works)
-- [Credits](#credits)
-- [License](#license)
+## What's new in 0.9.0-beta.2
+
+| Measured on a PS Vita 1000 at 500 MHz | beta.1 | beta.2 |
+|---|---|---|
+| Loading, until the main menu | 16 s | 3 s |
+| Loading a track (Sunken City, first time) | 13 s | 4 s |
+| From a race back to the menus | 15 s | 2 s |
+| Switching screens in Watto's shop | 3 s | under 1 s |
+| Watto's shop, buying parts | 20 fps | 40 fps |
+| Vehicle upgrades | 14 fps | 28 fps |
+| Boonta Training Course, average | 37 fps | 42 fps |
+| Spice Mine Run, average | 30 fps | 35 fps |
+| Spice Mine Run, frames at 30 fps or better | 67 % | 92 % |
+
+- **One command builds everything:** `release/build_all.sh`. It can also install Docker on Ubuntu and in WSL.
+- **Lighter build:** 15 instead of 25 minutes on the same Mac, and 4 GB of memory for Docker are enough.
+- **Smaller VPK:** 12 MB instead of 16 MB.
 
 ## Requirements
 
-**On the Vita:**
-- **A PS Vita with custom firmware:** HENkaku/Ensō and VitaShell. Tested on PS Vita 1000 (OLED) and PS Vita 2000 (Slim).
-  PS TV is not tested yet.
-- **`libshacccg.suprx` in `ur0:data/`:** the shader compiler that most 3D homebrew needs. Without it the game shows a
-  message and ends. [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D) extracts it on the Vita.
-- **About 550 MB free on `ux0:`.**
-- **Recommended plugins:**
-  - [**PSVshell**](https://github.com/Electry/PSVshell), set to the maximum clocks for this game: 500 MHz CPU, 222 MHz
-    GPU, 222 MHz bus and 166 MHz XBAR. Without it the game runs at 444 MHz and noticeably slower. Set the clocks in the
-    PSVshell menu and save a profile, or copy the included profile `release/psvshell/BYTS00001` to
-    `ur0:data/PSVshell/profiles/`. Higher clocks drain the battery faster.
-  - **CapUnlocker.** It lets the game use the fourth CPU core for a helper thread. Without it the helper shares a core
-    with the renderer and the game runs a little slower.
+**On the Vita**
+- HENkaku/Ensō and VitaShell. Tested on PS Vita 1000 and 2000, not on PS TV.
+- `ur0:data/libshacccg.suprx`. [ShaRKBR33D](https://github.com/Rinnegatamante/ShaRKBR33D) extracts it on the Vita.
+- About 550 MB free on `ux0:`.
+- Recommended: [PSVshell](https://github.com/Electry/PSVshell) at the maximum clocks (500 MHz CPU, 222 MHz GPU, 222 MHz
+  bus, 166 MHz XBAR). A profile is included. Without it the game runs at 444 MHz and noticeably slower.
+- Recommended: CapUnlocker, for a helper thread on the fourth CPU core.
 
-**Your own copy of the game:** *STAR WARS Episode I Racer* from GOG in its current version: build 51219387389185305,
-offline installer *1.0 hotfix3 (20791)*. Older GOG builds (for example 51175905610599688) and other releases are not
-supported. The build number is in `goggame-1288119483.info` in the game folder. If yours is older, update the game in
-GOG Galaxy or install the current offline installer from your GOG library. The tools check your copy.
-
-**On your PC, to build the VPK:**
-- [Docker](https://docs.docker.com/get-docker/) with about 8 GB of memory for containers (less works with fewer
-  parallel jobs, see below).
-- git and Python 3.9 or newer.
-- About 6 GB of free disk space and an internet connection for the first build.
+**On your PC**
+- *STAR WARS Episode I Racer* from GOG, build 51219387389185305 (offline installer *1.0 hotfix3 (20791)*). Other builds
+  and releases do not work.
+- [Docker](https://docs.docker.com/get-docker/) with at least 4 GB of memory, 8 GB is faster.
+- About 6 GB of free disk space.
 
 ## Building the VPK
 
-The port contains code that is translated from the game's executable, and LiveArea images made from the game's artwork.
-They are not part of this repository. The build script creates them from your own installation on your PC and then builds
-the VPK in the official VitaSDK Docker image. Nothing from your game leaves your PC.
+The VPK contains code translated from the game's executable and images made from its artwork, so you build it yourself.
+Everything runs in Docker on your PC, and nothing from your game leaves your PC.
 
-The build script has been tested on macOS (Apple Silicon) and on Windows 10 with WSL 2 (Ubuntu 22.04). Linux should
-work the same way; please report problems.
+**Windows 10 or 11.** The first time takes about an hour, most of it waiting. Plug in a laptop and leave the lid open.
 
-### 1. Install the tools
-
-**Windows 10 or 11** (the build runs in Ubuntu under WSL 2):
-1. Open PowerShell as administrator and run `wsl --install -d Ubuntu`. Restart the PC when asked. Then open *Ubuntu*
-   from the Start menu and choose a user name and password. All following commands run in this Ubuntu terminal.
-2. Install the tools and Docker in Ubuntu:
-   ```sh
-   sudo apt update && sudo apt install docker.io git python3 python3-venv python3-pip
-   sudo usermod -aG docker $USER
+1. Right-click the Start button and open *Terminal (Admin)* or *Windows PowerShell (Admin)*. Type this and press Enter:
    ```
-   Then close Ubuntu, run `wsl --shutdown` in PowerShell and open Ubuntu again, so that you are in the `docker` group.
-   Docker needs systemd in WSL, which current Ubuntu images turn on (`systemd=true` under `[boot]` in `/etc/wsl.conf`).
-   Docker Desktop works too: enable Ubuntu in its *Settings → Resources → WSL integration* instead of installing
-   `docker.io`.
-3. WSL gives Linux half of the PC's memory. With 16 GB or more that is enough. With less, build with `JOBS=2` (see
-   below), or raise the limit in `%UserProfile%\.wslconfig` (`memory=8GB` under `[wsl2]`).
-4. Keep the source in your Ubuntu home folder, as the commands below do, not under `/mnt/c`: it builds much faster there.
-5. Your GOG installation is reachable from Ubuntu as `/mnt/c/GOG Games/STAR WARS Racer` (offline installer) or
-   `/mnt/c/Program Files (x86)/GOG Galaxy/Games/STAR WARS Racer` (GOG Galaxy). Adjust it to where you installed the game.
-6. The finished VPK is in the Ubuntu file system. The build script prints its Windows path
-   (`\\wsl.localhost\Ubuntu\home\...`), or open the folder with `explorer.exe build/vpk` in Ubuntu.
+   wsl --install -d Ubuntu
+   ```
+   It downloads Ubuntu for a few minutes. Restart the PC if it asks for it. Do not click into the window while it works:
+   a click pauses it, and Esc continues.
+2. Check the version with `wsl -l -v`. If it shows 1 for Ubuntu, run these two commands. The second one can take ten
+   minutes and shows almost nothing:
+   ```
+   wsl --update
+   wsl --set-version Ubuntu 2
+   ```
+3. Open *Ubuntu* from the Start menu. The first time, choose a user name in small letters and a password. The password
+   stays invisible while you type.
+4. Copy these lines, paste them into the Ubuntu window with a right click and press Enter:
+   ```sh
+   git clone https://github.com/bytesilence/sw-racer-vita.git
+   cd sw-racer-vita
+   sh release/build_all.sh
+   ```
+5. The script asks to install Docker: press Enter and type your Ubuntu password. It finds the game by itself, either
+   installed or as the GOG offline installer in your Downloads folder. Otherwise a window opens where you choose it.
+6. Leave the window open. When it says *Ready*, the folder with everything for the Vita opens in Explorer.
 
-**macOS:**
-1. Install [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/). In *Settings → Resources*, give
-   it at least 8 GB of memory.
-2. Install git with `xcode-select --install` (or Homebrew). Python 3 comes with it.
-
-**Linux:** install Docker, git, Python 3 and the venv module with your package manager
-(for example `sudo apt install docker.io git python3 python3-venv python3-pip`), and add yourself to the `docker` group.
-
-**Without a Windows PC:** the game is made for Windows only, but you do not need to run it. Download the offline
-installer *1.0 hotfix3 (20791)* from your GOG library and extract it with [innoextract](https://constexpr.org/innoextract/)
-(`brew install innoextract` or `sudo apt install innoextract`):
-
+**macOS:** install [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/), give it 8 GB of memory in
+*Settings → Resources*, and download the offline installer from your GOG library to your Downloads folder. Then:
 ```sh
-innoextract -g -d "$PWD/STAR WARS Racer" "setup_star_warstm_episode_i_-_racertm_1.0_hotfix3_(20791).exe"
+curl -L https://github.com/bytesilence/sw-racer-vita/archive/refs/heads/main.tar.gz | tar -xz
+cd sw-racer-vita-main
+sh release/build_all.sh
 ```
 
-Give the target folder as a full path, as above: innoextract 1.8 (Ubuntu 22.04) fails with a relative one. Then pass the
-folder that contains `SWEP1RCR.EXE` to the tools below. They also find the icon and the default settings
-where innoextract puts them.
+**Linux:** the three lines from step 4 above. On Ubuntu and Debian the script offers to install Docker, elsewhere install it
+first.
 
-### 2. Get the source and the Python packages
+You can give the script a game folder or the GOG offline installer. A Windows PC is not needed: it extracts the installer
+itself (keep any `.bin` parts next to it).
+
+**Time:** about 15 minutes on a recent Mac, 40 minutes on a ThinkPad T430 from 2012. The first build also downloads the
+VitaSDK image (about 500 MB). Tested on macOS (Apple Silicon) and on Windows 10 with WSL 2.
+
+**Result:** the folder `build/for-vita` with the VPK, the game data `SW_RACER`, the PSVshell profile and `COPY-TO-VITA.txt`.
+**Options:** `--choose` opens a window to choose the game (Windows), `--with-saves` takes your PC pilots and progress
+along, `--output FOLDER` writes the result somewhere else.
+
+<details>
+<summary><b>If something goes wrong</b></summary>
+
+- *"Killed" or exit code 137*: Docker ran out of memory. Give it more, or run `JOBS=2 sh release/build_all.sh`.
+- *"not the game build this port supports"*: update the game in GOG Galaxy or download the current offline installer.
+- *"runs under WSL 1"* or *"Docker does not run"* in Windows: do step 2 above.
+- *The PowerShell window seems to hang*: press Esc, a click into the window pauses it.
+- *Docker Desktop in Windows*: turn on *Settings → Resources → WSL integration* for Ubuntu.
+- *Many compiler warnings*: expected, they do not stop the build.
+- Anything else: please open an issue with the log `build/vpk/build_all.log`.
+
+</details>
+
+<details>
+<summary><b>Building step by step, without build_all.sh</b></summary>
+
+Install Docker and add yourself to the `docker` group. In WSL, keep the source in your Ubuntu home folder, not under
+`/mnt/c`.
 
 ```sh
-git clone https://github.com/bytesilence/sw-racer-vita.git
-cd sw-racer-vita
-python3 -m venv .venv
-. .venv/bin/activate
-python3 -m pip install -r release/requirements.txt
+release/build_vpk.sh "/path/to/STAR WARS Racer"                    # the VPK, in build/vpk
+python3 release/prepare_game_data.py "/path/to/STAR WARS Racer"    # the game data, SW_RACER
 ```
 
-The packages are capstone 5.0.7 and unicorn 2.1.4 in exactly these versions (the generated code depends on them), and
-Pillow for the LiveArea images.
+To extract the offline installer yourself:
+`innoextract -g -d "$PWD/STAR WARS Racer" "setup_star_warstm_episode_i_-_racertm_1.0_hotfix3_(20791).exe"`.
+To run the tools on your PC instead of in Docker, set `TOOLS=host` (needs git, patch, Python 3.9 or newer and the packages
+in `release/requirements.txt`). The comments at the top of the scripts explain all options.
 
-### 3. Build
+</details>
 
-```sh
-release/build_vpk.sh "/path/to/STAR WARS Racer"
-```
+<details>
+<summary><b>Freeing the disk space again</b></summary>
 
-The script:
-1. checks your tools and your game (the English GOG executable),
-2. downloads the pinned dependencies (pcrecomp, SW_RACER_RE, Unicorn) into `build/vpk/deps`,
-3. translates the game code from your `SWEP1RCR.EXE` and reads the film decoder tables from your `Smush.dll`,
-4. makes the bubble icon and LiveArea images from your game's artwork,
-5. builds Unicorn and the port in the VitaSDK Docker image (30–90 minutes; the first run also downloads the image).
-   For example about 30 minutes on an Apple M-series Mac with `JOBS=8`, and 80 minutes on an 8-core Windows laptop
-   with the default 4 jobs. With 16 GB of memory or more for Docker, `JOBS=8` is about twice as fast.
+The Docker images take about 5 GB and the folder `sw-racer-vita` about 1 GB. Keep them if you want to build updates.
+`docker system prune -a` removes all unused images, also those of other projects. If you installed Ubuntu only for this,
+`wsl --unregister Ubuntu` in PowerShell deletes it with everything in it, so copy the VPK first.
 
-The compiler prints many warnings about the generated code (for example "infinite recursion detected" or "may be used
-uninitialized"). They are expected and do not stop the build.
+</details>
 
-The result is `build/vpk/SW-Racer-Vita-0.9.0-beta.1.vpk`. Later builds reuse the downloads.
-
-**If something goes wrong:**
-- *Docker runs out of memory* (the build stops with "Killed" or exit code 137): give Docker more memory, or build with
-  fewer parallel jobs: `JOBS=2 release/build_vpk.sh "/path/to/STAR WARS Racer"`.
-- *"not the game build this port supports"*: your copy is another GOG build or release. Update the game in GOG Galaxy,
-  or install or extract the current offline installer *1.0 hotfix3 (20791)* from your GOG library.
-- *"no LiveArea images"*: the message above it names the missing file. The VPK works without the images, but has no
-  icon and background on the Vita.
-- *"Python needs capstone 5.0.7 and unicorn 2.1.4"*: activate the virtual environment (`. .venv/bin/activate`) and
-  install the packages again.
-
-**The VPK contains code and images made from your copy of the game. It is for your own use: do not share it.**
+**The VPK is for your own use. Do not share it.**
 
 ## Installation on the Vita
 
-1. **Prepare the game data on your PC.** No extra packages are needed:
+1. Copy the folder `SW_RACER` to `ux0:data/`. USB in VitaShell is much faster than FTP. Afterwards
+   `ux0:data/SW_RACER/SWEP1RCR.EXE` must exist.
+2. Copy the VPK to the Vita and install it with VitaShell. The warning about extended permissions is expected.
+3. Optional: set the maximum clocks in PSVshell and save a profile, or copy `PSVshell/BYTS00001` to
+   `ur0:data/PSVshell/profiles/`.
 
-   ```sh
-   python3 release/prepare_game_data.py "/path/to/STAR WARS Racer"
-   ```
+If a file is missing, the game says so at start. The first start takes a few seconds longer.
 
-   The tool checks your installation against GOG's own checksum list. Then it creates a folder `SW_RACER` with
-   everything the port needs. Your installation is not changed.
-   - GOG's starting pilot ANAKIN and the default records come along, as in a fresh installation. Add `--with-saves`
-     to take your own PC pilots and progress along too.
-   - Add `--output FOLDER` to choose where `SW_RACER` is created. On Windows, run the tool in Ubuntu with, for example,
-     `--output /mnt/c/Users/YOUR_NAME/Desktop` to get the folder on your desktop.
-2. **Copy `SW_RACER` to `ux0:data/` on the Vita.** USB in VitaShell is much faster than FTP, the folder holds about
-   2,600 files. Afterwards these must exist: `ux0:data/SW_RACER/SWEP1RCR.EXE` and `ux0:data/SW_RACER/data/`.
-3. **Copy the VPK to the Vita and install it with VitaShell.** VitaShell warns about extended permissions. That is
-   expected.
-4. **Optional:** set PSVshell to the maximum clocks for the game, or copy the included profile
-   `release/psvshell/BYTS00001` to `ur0:data/PSVshell/profiles/` (see [Requirements](#requirements)).
+## Updating
 
-If game files or `libshacccg.suprx` are missing, or the `SWEP1RCR.EXE` is not the supported version, the game says so at
-start.
+```sh
+cd sw-racer-vita
+git pull
+sh release/build_all.sh
+```
 
-Starting takes about half a minute until the intro videos. The first start takes a few seconds longer, because the
-game prepares its shaders once.
-
-To update, install the new VPK over the old one. Game data and saves stay where they are.
+Then install the new VPK over the old one. Game data and saves stay on the Vita. If you got the source with `curl`,
+delete the folder `sw-racer-vita-main` first and run the three macOS commands again.
 
 ## Controls
 
 | Race | |
 |---|---|
-| R | Accelerate |
-| L | Brake |
-| Left stick | Steer (analog) |
+| R / L | Accelerate / brake |
+| Left stick | Steer |
 | Right stick (left/right) | Tilt |
 | Cross | Boost |
 | Square | Slide |
@@ -195,108 +181,68 @@ To update, install the new VPK over the old one. Game data and saves stay where 
 | Select | Camera |
 | Start or Circle | Pause |
 
-**Menus:**
-- The left stick and the D-pad both move between items, one item per press.
-- Cross confirms, Circle goes back.
-- Creating a pilot opens the Vita keyboard.
+In menus, the left stick or D-pad moves, Cross confirms and Circle goes back.
 
-## Saves and logs
-
-The game saves on its own to `ux0:data/SW_RACER/save/`:
-- `data/player/`: pilots (`NAME.sav`) and records (`tgfd.dat`)
-- `data/config/`: settings
-
-To back up your progress, copy this folder while the game is closed. Copying a new `SW_RACER` folder from your PC
-over the old one keeps it.
-
-Each start writes a log to `ux0:data/SW_RACER/logs/`. The newest 20 logs are kept.
+Pilots, records and settings are in `ux0:data/SW_RACER/save/`. Copy this folder to back up your progress.
 
 ## Performance
 
-Races run at about 30–40 fps on a Vita at 500 MHz with the recommended plugins, depending on the track and the number of
-opponents nearby. For example, Boonta Training Course runs at about 40 fps, and Spice Mine Run at about 30 fps on
-average, with drops to about 20–25 fps in the open mine section.
-
-- The graphics settings are tuned for the Vita. Changing them in the game's options menu may cost performance.
-- Some screens outside the race run slower than the race: the vehicle selection runs at about 23 fps, and switching
-  screens in Watto's shop takes about 3 seconds.
+At 500 MHz with the recommended plugins, races run at about 30–40 fps, depending on the track and the opponents nearby.
+The open mine section of Spice Mine Run drops to about 25 fps. The vehicle selection and Watto's shop run at about
+27–40 fps. The graphics settings are tuned for the Vita, changing them in the options may cost performance.
 
 ## Known issues
 
-- At the start of a race, the energy binder between the engines can show parts of the scenery behind it for a moment.
-- The first time the hangar opens, a small broken model can appear in the background. It is gone after leaving the screen.
-- In the hangar, the large creature behind the pod can have a wrong texture on its head and a missing neck.
-- After most scene changes, including the start of a race, parts of the 3D scene are missing for a second or two until
-  everything is loaded.
-- A 3D frame can flash briefly just before the intro videos.
-- At the end of a race, the track can disappear for a moment before the menu appears.
-- The winner ceremony cannot be skipped, and it pauses for a while before the menu appears.
-- The shadows of pods have shown wrong shapes in some test versions. Please report it if you see it.
 - Multiplayer is not supported.
+- After most scene changes, parts of the 3D scene are missing for a second or two.
+- At the start of a race, the energy binder between the engines can show parts of the scenery behind it.
+- At the end of a race, the track can disappear for a moment before the menu appears.
+- The winner ceremony cannot be skipped and pauses before the menu appears.
+- In the hangar, the large creature behind the pod can have a wrong texture and a missing neck, and a small broken model
+  can appear in the background.
+- A 3D frame can flash briefly just before the intro videos.
 
-## What's next
+## Milestones
 
-The game is playable from start to finish. Work goes on to make it faster and fix the remaining graphics bugs, roughly
-in this order and without dates:
+In this order, without dates:
 
-- **Speed in races:** translate more of the game code to native ARM code, so that the heavier tracks also hold 30 fps,
-  and in the end replace the Unicorn emulator completely.
-- **Screens outside races:** a faster vehicle selection, Watto's shop and results screen.
-- **Loading:** shorter loading times, for example by loading the race while the planet video plays.
-- **Graphics:** the known issues above, models with small missing parts in the hangar, and scenes that take a second to
-  build up after a change.
+1. **Steady 30 fps in races**, also in wide open areas like the mine of Spice Mine Run.
+2. **Graphics:** the known issues above and missing parts of models in the hangar.
+3. **Faster screens outside races**, and loading the race while the planet video plays.
+4. **No more emulator:** translate the rest of the game and remove Unicorn completely.
+5. **Multiplayer** between two or more Vitas over the local network, once the emulator is gone.
 
 ## Reporting bugs
 
-Please [open an issue](https://github.com/bytesilence/sw-racer-vita/issues) and attach the newest log from
-`ux0:data/SW_RACER/logs/`. Say what you did, on which track and with which vehicle, and which Vita model and plugins
-you use. A photo or screenshot helps for graphics bugs.
-
-For a detailed log, create an empty file `ux0:data/SW_RACER/log-full.txt` before starting the game. It applies to the
-next start only (the game deletes the file).
+Please [open an issue](https://github.com/bytesilence/sw-racer-vita/issues) with the newest log from
+`ux0:data/SW_RACER/logs/`, the track and vehicle, your Vita model and your plugins. A photo helps for graphics bugs. For a
+detailed log, create an empty file `ux0:data/SW_RACER/log-full.txt` before the start.
 
 ## How it works
 
-This is not a source port. The port runs the unmodified x86 executable of the PC version on the Vita's ARM CPU in
-three ways:
-- **Static recompilation:** most of the game code runs as ARM code, translated ahead of time from the x86 instructions.
-  This covers the race logic, 3D scene, HUD and menus. The translated code still mimics the x86 CPU: registers, flags and
-  memory accesses.
-- **Emulation:** everything that is not translated runs in an x86 emulator (Unicorn). That is mainly start-up, loading,
-  parts of the menus and rare code paths.
-- **Rewritten hot paths:** the most expensive work is rewritten natively for the Vita. This covers transforms, lighting,
-  clipping, collision and drawing of pods and track. Each path was compared with the original on the Vita and falls back
-  to it on any difference.
+This is not a source port. The original x86 executable runs on the Vita's ARM CPU in three ways:
+- **Static recompilation:** most of the game code is translated to ARM code when you build the VPK.
+- **Rewritten hot paths:** the most expensive work, such as transforms, lighting, clipping, collision and drawing, is
+  native code written for the Vita. Each path was compared with the original.
+- **Emulation:** the rest runs in Unicorn, mainly the program start, the settings and rare code paths.
 
-Around that:
-- **Windows, DirectDraw, Direct3D and DirectSound:** reimplemented for the Vita, with rendering through vitaGL.
-- **Widescreen:** a wider field of view for the 16:9 screen, with the HUD moved to the screen edges.
-- **CPU cores:** game logic, 3D scene, rendering and helper work run on separate cores.
+Windows, DirectDraw, Direct3D and DirectSound are reimplemented for the Vita, with rendering through vitaGL. Game logic,
+3D scene, rendering and helper work run on separate CPU cores.
 
 ## Credits
 
-- [SW_RACER_RE](https://github.com/tim-tim707/SW_RACER_RE): reverse engineering of the game, used as the reference for
-  names and addresses.
-- [pcrecomp](https://github.com/sp00nznet/pcrecomp): the x86 lifter that the static recompilation is built on.
-- [VitaSDK](https://vitasdk.org): toolchain and libraries for the PS Vita, including zlib.
-- [vitaGL](https://github.com/Rinnegatamante/vitaGL), [vitaShaRK](https://github.com/Rinnegatamante/vitaShaRK) and
-  math-neon: OpenGL, runtime shader compilation and math for the Vita.
-- [Unicorn Engine](https://www.unicorn-engine.org): CPU emulator for the parts of the game code that are not translated.
-- PSVshell, CapUnlocker and the Vita homebrew community.
-- Written with the AI coding assistants OpenAI Codex and Claude (Anthropic), see the note at the top.
+[SW_RACER_RE](https://github.com/tim-tim707/SW_RACER_RE) (reverse engineering of the game),
+[pcrecomp](https://github.com/sp00nznet/pcrecomp) (x86 lifter), [VitaSDK](https://vitasdk.org),
+[vitaGL](https://github.com/Rinnegatamante/vitaGL) and [vitaShaRK](https://github.com/Rinnegatamante/vitaShaRK),
+math-neon, [Unicorn Engine](https://www.unicorn-engine.org), PSVshell, CapUnlocker and the Vita homebrew community.
+Written with OpenAI Codex and Claude (Anthropic).
 
 ## License
 
-The port's own code is licensed under the **GNU General Public License, version 2 or (at your option) any later
-version** (GPL-2.0-or-later). See [LICENSE](LICENSE).
-
-- The patch to Unicorn (`vita/unicorn-test/unicorn-vita.patch`) belongs to Unicorn and is under its license (GPL-2.0).
-- The icon and pictures in `release/artwork/` are original artwork of this project, drawn in code without any game or
-  Star Wars material, and are under the same license as the code.
-- The libraries the VPK uses have their own licenses, see [THIRD_PARTY.md](THIRD_PARTY.md).
-- The code, tables and images that the build script creates from your copy of the game are not covered by this license.
-  They stay on your PC and in your VPK. Do not distribute them.
+The port's own code and the pictures in `release/artwork/` are licensed under **GPL-2.0-or-later**, see [LICENSE](LICENSE).
+The Unicorn patch is GPL-2.0. Libraries have their own licenses, see [THIRD_PARTY.md](THIRD_PARTY.md). The code, tables and
+images that the build creates from your copy of the game are not covered: do not distribute them.
 
 *Star Wars* and *Star Wars Episode I: Racer* are trademarks of Lucasfilm Ltd. This project is not affiliated with or
-endorsed by Lucasfilm, Disney, LucasArts, Aspyr or GOG. It contains no game data. You need your own legally purchased
-copy of the game.
+endorsed by Lucasfilm, Disney, LucasArts, Aspyr or GOG. It contains no game data. You need your own legally purchased copy
+of the game.

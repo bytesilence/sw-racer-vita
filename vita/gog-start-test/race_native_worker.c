@@ -12,7 +12,7 @@ void race_tick_read(uint32_t address, void *out, size_t bytes);
 void race_tick_write(uint32_t address, const void *in, size_t bytes);
 
 extern const RaceNativeEntry race_native_worker_table[];
-extern const unsigned race_native_worker_count, race_native_count;
+extern const unsigned race_native_worker_count;
 
 uintptr_t race_native_worker_page[1u << 20];
 uint16_t race_native_worker_x87_sticky, race_native_worker_x87_control;
@@ -105,7 +105,8 @@ int64_t race_native_worker_ftol_invalid(void)
 
 bool race_native_worker_start(FILE *report)
 {
-    if (race_native_worker_count != race_native_count) {
+    // 11.40: only the call trees of scene, HUD and face lists (WORKER_ROOTS in generate_native_functions.py).
+    if (!race_native_worker_count) {
         fputs("race_native_worker=FAIL table\n", report);
         return false;
     }
@@ -168,6 +169,13 @@ static RaceNativeResult fiber_enter(NxFiber *f)
     return result;
 }
 
+// Bytes the running fiber can still use; the start of a fiber keeps FIBER_RESERVE for it.
+size_t race_native_worker_stack_left(void)
+{
+    const uintptr_t here = (uintptr_t)__builtin_frame_address(0), low = (uintptr_t)fiber_stack;
+    return fiber_running && here > low && here - low < FIBER_STACK ? here - low : 0;
+}
+
 void race_native_worker_yield(CPU *g, uint32_t eip, uint32_t await_eip, uint32_t await_esp, unsigned kind)
 {
     NxFiber *const f = fiber_running;
@@ -197,10 +205,27 @@ static int entry_index(uint32_t address)
     return low < race_native_worker_count && race_native_worker_table[low].address == address ? (int)low : -1;
 }
 
+// Translated for the game thread, but not in the variant of CPU2: the call runs as blocks. Expected: none.
+static struct { uint32_t address; uint32_t count; } missing[8];
+
+static void note_missing(uint32_t address)
+{
+    if (!race_native_is_entry(address) && !race_native_is_loop_entry(address)) return;
+    for (unsigned i = 0; i < sizeof(missing) / sizeof(*missing); ++i) {
+        if (missing[i].count && missing[i].address != address) continue;
+        missing[i].address = address;
+        ++missing[i].count;
+        return;
+    }
+}
+
 RaceNativeResult race_native_worker_call(void *cpu, uint32_t target, uint16_t *sticky, uint16_t *control)
 {
     const int index = entry_index(target);
-    if (index < 0) return RACE_NATIVE_NOT_RUN;
+    if (index < 0) {
+        note_missing(target);
+        return RACE_NATIVE_NOT_RUN;
+    }
     CPU *const g = cpu;
     if (!(race_native_worker_table[index].flags & RACE_NATIVE_MAY_YIELD)) {
         const uint32_t ret = rd32(g->esp);
@@ -231,6 +256,7 @@ void (*race_native_worker_indirect(uint32_t target))(CPU *)
 {
     if (!race_native_is_entry(target)) return NULL;
     const int index = entry_index(target);
+    if (index < 0) note_missing(target);
     return index < 0 ? NULL : race_native_worker_table[index].run;
 }
 
@@ -240,6 +266,8 @@ void race_native_worker_report(FILE *report)
     fprintf(report, "race_native_worker_summary fibers=%" PRIu64 " direct=%" PRIu64 " refused=%" PRIu64 " yields=%" PRIu64
         " resumes=%" PRIu64 " deepest=%u faults=%" PRIu64 " slow_reads=%" PRIu64 " slow_writes=%" PRIu64 "\n",
         started, direct, refused, yields, resumes, deepest, faults, slow_reads, slow_writes);
+    for (unsigned i = 0; i < sizeof(missing) / sizeof(*missing) && missing[i].count; ++i)
+        fprintf(report, "race_native_worker_missing entry=%08" PRIx32 " count=%" PRIu32 "\n", missing[i].address, missing[i].count);
     for (unsigned i = 0; i < SLOW_SLOTS; ++i)
         if (slow_pages[i].count >= 2000) fprintf(report, "race_native_worker_slow_page %05" PRIx32 "000 count=%" PRIu32 "\n",
             slow_pages[i].page, slow_pages[i].count);

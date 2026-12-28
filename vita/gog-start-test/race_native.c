@@ -160,6 +160,13 @@ void race_native_map(uint32_t start, uint32_t size, uint8_t *bytes)
     for (uint32_t page = first; page < end; ++page) race_native_page[page] = race_native_write_page[page] = offset;
 }
 
+void race_native_map_read(uint32_t start, uint32_t size, uint8_t *bytes)
+{
+    race_native_map(start, size, bytes);
+    for (uint32_t page = (start + PAGE - 1) / PAGE; page < (uint32_t)(((uint64_t)start + size) / PAGE); ++page)
+        race_native_write_page[page] = NOT_MAPPED;
+}
+
 // Slow accesses per guest page (open addressing, first pages only): shows
 // which memory misses the page table.
 enum { SLOW_SLOTS = 64 };
@@ -172,7 +179,8 @@ static void count_slow(uint32_t address)
 {
     ++slow_total;
     const uint32_t page = address >> 12;
-    for (unsigned i = 0, at = (page * 2654435761u) >> 26; i < SLOW_SLOTS; ++i, at = (at + 1) % SLOW_SLOTS) {
+    // 11.46: a full table was searched to its end for every other page, about 100 times per picture.
+    for (unsigned i = 0, at = (page * 2654435761u) >> 26; i < 4; ++i, at = (at + 1) % SLOW_SLOTS) {
         if (slow_pages[at].count && slow_pages[at].page != page) continue;
         slow_pages[at].page = page;
         ++slow_pages[at].count;
@@ -352,14 +360,17 @@ void race_native_start(FILE *report, uint32_t skip_entry)
     // The translator is the default for normal play; the old interpreter path stays
     // reachable through the one-shot marker native-off for comparisons.
     race_native_mode = RACE_NATIVE_ON;
-    if (sceIoRemove("ux0:/data/SW_RACER/native-shadow.txt") >= 0) race_native_mode = RACE_NATIVE_SHADOW;
-    else if (sceIoRemove("ux0:/data/SW_RACER/native-time.txt") >= 0) race_native_mode = RACE_NATIVE_TIME;
+    // 11.40: the shadow variant of the translations is built on request only (CMake option VITA_GOG_NATIVE_SHADOW).
+    if (sceIoRemove("ux0:/data/SW_RACER/native-shadow.txt") >= 0) {
+        if (race_native_shadow_count) race_native_mode = RACE_NATIVE_SHADOW;
+        else fputs("race_native_shadow=not_built (VITA_GOG_NATIVE_SHADOW)\n", report);
+    } else if (sceIoRemove("ux0:/data/SW_RACER/native-time.txt") >= 0) race_native_mode = RACE_NATIVE_TIME;
     else if (sceIoRemove("ux0:/data/SW_RACER/native-off.txt") >= 0) race_native_mode = RACE_NATIVE_OFF;
     else (void)sceIoRemove("ux0:/data/SW_RACER/native-on.txt");
     const uint32_t expected[9] = {sizeof(CPU), offsetof(CPU, eax), offsetof(CPU, edi), offsetof(CPU, cf),
         offsetof(CPU, st), offsetof(CPU, fpu_top), offsetof(CPU, fpu_valid), offsetof(CPU, fpu_sw),
         offsetof(CPU, fs_base)};
-    if (memcmp(expected, race_native_layout, sizeof(expected)) || race_native_count != race_native_shadow_count) {
+    if (memcmp(expected, race_native_layout, sizeof(expected)) || (race_native_shadow_count && race_native_count != race_native_shadow_count)) {
         fputs("race_native=FAIL layout\n", report);
         race_native_mode = RACE_NATIVE_OFF;
     }

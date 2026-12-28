@@ -41,7 +41,29 @@ struct Win32RaceSfx {
     uint64_t loader_us, longest_us;
 };
 
+// 11.45: the TGA pictures of the menus stay in memory. The game reads the same 75 to 83 files twice at the start and again after every
+// race: the path, the open and the first block of a small file took longer than its pixels, and two of the files do not exist (each of
+// them a search through three folders). Marker picture-files-card: from the card each time as until 11.44. Only the files the game asks
+// for; it cannot write below data/images (save_path).
+enum { PICTURE_FILES = 112, PICTURE_NAME = 48, PICTURE_SMALL = 64 * 1024, PICTURE_POOL = 768 * 1024, PICTURE_LARGE_MOST = 1024 * 1024,
+    PICTURE_MEMORY_LEFT = 12 * 1024 * 1024 };
+typedef struct {
+    char name[PICTURE_NAME];
+    Win32CachedAsset asset;  // bytes NULL: the file does not exist
+} PictureFile;
+typedef struct Win32PictureFiles {
+    PictureFile *files[PICTURE_FILES];
+    uint8_t *pool;
+    int pool_block;
+    uint32_t pool_used, large_bytes;
+    unsigned count, hits, missing, refused, reported;
+    bool off;
+} Win32PictureFiles;
+
 static const uint32_t generic_read = UINT32_C(0x80000000);
+static void close_pictures(Win32Files *files);
+// 11.45: data/default.mat for the short way of the material loader (load_paths.c); known after the game opened it once.
+static const Win32CachedAsset *default_material;
 
 static uint32_t resolve_path(const Win32Files *files, const char *guest, char native[NATIVE_PATH_SIZE]);
 
@@ -159,8 +181,10 @@ bool win32_files_open(Win32Files *files, const char *executable_path, bool isola
     // 10.27: both shortcuts are on in every session; the markers bring back the card accesses until 10.26 for one start.
     files->wave_headers_read = sceIoRemove("ux0:/data/SW_RACER/wave-headers-read.txt") >= 0;
     files->block_cache_off = sceIoRemove("ux0:/data/SW_RACER/block-cache-off.txt") >= 0;
-    fprintf(log, "file_shortcuts wave_headers=%s block_cache=%s\n", files->wave_headers_read ? "read" : "derived",
-        files->block_cache_off ? "off" : "on");
+    files->pictures = calloc(1, sizeof(*files->pictures));
+    if (files->pictures) files->pictures->off = sceIoRemove("ux0:/data/SW_RACER/picture-files-card.txt") >= 0;
+    fprintf(log, "file_shortcuts wave_headers=%s block_cache=%s pictures=%s\n", files->wave_headers_read ? "read" : "derived",
+        files->block_cache_off ? "off" : "on", files->pictures && !files->pictures->off ? "memory" : "card");
     const char *separator = strrchr(executable_path, '/');
     if (separator == NULL || (size_t)(separator - executable_path) >= sizeof(files->root)) {
         return false;
@@ -249,6 +273,8 @@ void win32_files_close(Win32Files *files)
     for (unsigned i = 0; i < WIN32_FILE_SEARCH_COUNT; ++i) {
         close_search(&files->searches[i]);
     }
+    default_material = NULL;
+    close_pictures(files);
     for (unsigned i = 0; i < WIN32_ASSET_CACHE_COUNT; ++i) {
         release_asset(files->assets[i].bytes, files->assets[i].block);
     }
@@ -720,6 +746,34 @@ Win32WaveProbe win32_file_probe_wave(uc_engine *uc, Win32Files *files, uint32_t 
     return WIN32_WAVE_READY;
 }
 
+// 11.43: a sound in the folders of a list "a;b;c", in its order, as swrSound_RegisterSound searches them. missing: folders without it.
+// WIN32_WAVE_FALLBACK: the list of the port does not decide it (another release, an unknown folder), the game has to open the files.
+Win32WaveProbe win32_file_search_wave(Win32Files *files, const char *folders, const char *name, Win32WaveInfo *info, unsigned *missing)
+{
+    enum { FOLDER = 127 };  // the game copies no more of a folder
+    *missing = 0;
+    if (!files->wav_case_insensitive) return WIN32_WAVE_FALLBACK;
+    while (*folders) {
+        folders += strspn(folders, ";");
+        const size_t length = strcspn(folders, ";");
+        char guest[NATIVE_PATH_SIZE];
+        const int path = length && length <= FOLDER ? snprintf(guest, sizeof(guest), "%.*s/%s", (int)length, folders, name) : 0;
+        if (path <= 0 || (size_t)path >= sizeof(guest)) return WIN32_WAVE_FALLBACK;
+        for (char *c = guest; *c; ++c) if (*c == '\\') *c = '/';
+        WaveCacheEntry *entry;
+        const Win32WaveProbe result = lookup_wave(files, guest, true, &entry, NULL);
+        if (result == WIN32_WAVE_FALLBACK || (result == WIN32_WAVE_READY && !entry->wave.bytes)) return WIN32_WAVE_FALLBACK;
+        if (result == WIN32_WAVE_READY) {
+            ++files->wave_cache->reused;
+            *info = entry->wave;
+            return WIN32_WAVE_READY;
+        }
+        ++*missing;
+        folders += length;
+    }
+    return WIN32_WAVE_MISSING;
+}
+
 void win32_file_remember_wave(Win32Files *files, Win32WaveInfo *pending, const Win32WaveInfo *info)
 {
     if (info->bytes && !pending->bytes) {
@@ -1139,6 +1193,13 @@ static uint8_t *allocate_block(uint32_t bytes, int *block)
     return memory;
 }
 
+const uint8_t *win32_files_default_material(uint32_t *size)
+{
+    if (!default_material) return NULL;
+    *size = default_material->size;
+    return default_material->bytes;
+}
+
 static const Win32CachedAsset *cached_asset(Win32Files *files, FILE *log, const char *path)
 {
     static const char control_map[] = "/data/config/current/current_control.map";
@@ -1205,9 +1266,106 @@ static const Win32CachedAsset *cached_asset(Win32Files *files, FILE *log, const 
         asset->bytes = bytes;
         asset->size = size;
         asset->block = block;
+        if (strcmp(name, "/default.mat") == 0) default_material = asset;
         return asset;
     }
     return NULL;
+}
+
+static const char *picture_name(const char *guest)
+{
+    static const char folder[] = "data/images/";
+    while (guest[0] == '.' && guest[1] == '/') guest += 2;
+    const size_t length = strlen(guest), prefix = sizeof(folder) - 1;
+    return length > prefix + 4 && length - prefix < PICTURE_NAME && match_name(guest, folder, prefix)
+        && match_name(guest + length - 4, ".tga", 4) && !strchr(guest + prefix, '/') ? guest + prefix : NULL;
+}
+
+static const PictureFile *find_picture(Win32PictureFiles *pictures, const char *name)
+{
+    for (unsigned i = 0; i < pictures->count; ++i)
+        if (strcmp(pictures->files[i]->name, name) == 0) {
+            ++pictures->hits;
+            return pictures->files[i];
+        }
+    return NULL;
+}
+
+static uint8_t *picture_memory(Win32PictureFiles *pictures, uint32_t size, int *block)
+{
+    if (size <= PICTURE_SMALL) {
+        if (!pictures->pool) pictures->pool = allocate_block(PICTURE_POOL, &pictures->pool_block);
+        if (!pictures->pool || size > PICTURE_POOL - pictures->pool_used) return NULL;
+        return pictures->pool + pictures->pool_used;
+    }
+    // The surfaces of the game take user memory when their own runs out (win32_draw.c): leave them enough.
+    SceKernelFreeMemorySizeInfo info = {.size = sizeof(info)};
+    if (size > PICTURE_LARGE_MOST || sceKernelGetFreeMemorySize(&info) < 0 || info.size_user < PICTURE_MEMORY_LEFT + (int)size) return NULL;
+    return allocate_block(size, block);
+}
+
+// path: the file on the card, NULL: it does not exist.
+static const Win32CachedAsset *keep_picture(Win32PictureFiles *pictures, const char *name, const char *path)
+{
+    SceIoStat stat;
+    PictureFile *file = pictures->count < PICTURE_FILES ? calloc(1, sizeof(*file)) : NULL;
+    if (!file || (path && (sceIoGetstat(path, &stat) < 0 || !SCE_S_ISREG(stat.st_mode) || stat.st_size <= 0
+            || stat.st_size > PICTURE_LARGE_MOST))) {
+        free(file);
+        ++pictures->refused;
+        return NULL;
+    }
+    strcpy(file->name, name);
+    if (path) {
+        const uint32_t size = (uint32_t)stat.st_size;
+        uint8_t *const bytes = picture_memory(pictures, size, &file->asset.block);
+        const SceUID fd = bytes ? sceIoOpen(path, SCE_O_RDONLY, 0) : -1;
+        uint32_t done = 0;
+        while (fd >= 0 && done < size) {
+            const int got = sceIoRead(fd, bytes + done, size - done);
+            if (got <= 0) break;
+            done += (uint32_t)got;
+        }
+        if (fd >= 0) sceIoClose(fd);
+        if (done != size) {
+            if (file->asset.block > 0) sceKernelFreeMemBlock(file->asset.block);
+            free(file);
+            ++pictures->refused;
+            return NULL;
+        }
+        file->asset.bytes = bytes;
+        file->asset.size = size;
+        if (size <= PICTURE_SMALL) pictures->pool_used += (size + 15) & ~15u;
+        else pictures->large_bytes += size;
+    } else ++pictures->missing;
+    pictures->files[pictures->count++] = file;
+    return path ? &file->asset : NULL;
+}
+
+// After every picture the game presents; prints once after a load that opened TGA files.
+void win32_files_report_pictures(const Win32Files *files, FILE *log)
+{
+    Win32PictureFiles *pictures = files->pictures;
+    if (!pictures || pictures->reported == pictures->count + pictures->hits + pictures->refused) return;
+    pictures->reported = pictures->count + pictures->hits + pictures->refused;
+    SceKernelFreeMemorySizeInfo info = {.size = sizeof(info)};
+    sceKernelGetFreeMemorySize(&info);
+    fprintf(log, "picture_files kept=%u missing=%u small_bytes=%" PRIu32 " large_bytes=%" PRIu32 " hits=%u refused=%u user_free=%d\n",
+        pictures->count - pictures->missing, pictures->missing, pictures->pool_used, pictures->large_bytes, pictures->hits,
+        pictures->refused, info.size_user);
+}
+
+static void close_pictures(Win32Files *files)
+{
+    Win32PictureFiles *pictures = files->pictures;
+    if (!pictures) return;
+    for (unsigned i = 0; i < pictures->count; ++i) {
+        if (pictures->files[i]->asset.block > 0) sceKernelFreeMemBlock(pictures->files[i]->asset.block);
+        free(pictures->files[i]);
+    }
+    if (pictures->pool) sceKernelFreeMemBlock(pictures->pool_block);
+    free(pictures);
+    files->pictures = NULL;
 }
 
 static const Win32CachedAsset *cached_original_path(const Win32Files *files, const char *guest)
@@ -1244,6 +1402,8 @@ static uint32_t open_file_path(Win32Files *files, FILE *log, const uint32_t *arg
         ? cached_original_path(files, guest) : NULL;
     const bool compare = known && files->benchmark_cached_paths;
     const bool direct = known && (!compare || files->cached_path_calls[1] <= files->cached_path_calls[0]);
+    const char *const picture = files->pictures && !files->pictures->off && !overlay && !indexed ? picture_name(guest) : NULL;
+    const Win32CachedAsset *picture_asset = NULL;
     if (writable) {
         static const int dispositions[] = {
             [CREATE_NEW] = SCE_O_CREAT | SCE_O_EXCL,
@@ -1271,10 +1431,18 @@ static uint32_t open_file_path(Win32Files *files, FILE *log, const uint32_t *arg
             *error = WIN32_ERROR_ACCESS_DENIED;
             return UINT32_MAX;
         }
-        if (indexed) {
+        const PictureFile *const kept = picture ? find_picture(files->pictures, picture) : NULL;
+        if (kept && !kept->asset.bytes) {
+            *error = WIN32_ERROR_FILE_NOT_FOUND;
+            return UINT32_MAX;
+        }
+        if (kept) {
+            picture_asset = &kept->asset;
+        } else if (indexed) {
             snprintf(native, sizeof(native), "%s/%s", files->root, indexed);
         } else if (!exists && !direct) {
             *error = resolve_path(files, guest, native);
+            if (*error == WIN32_ERROR_FILE_NOT_FOUND && picture) keep_picture(files->pictures, picture, NULL);
             if (*error != 0) {
                 if (compare) ++files->cached_path_mismatches;
                 return UINT32_MAX;
@@ -1298,7 +1466,9 @@ static uint32_t open_file_path(Win32Files *files, FILE *log, const uint32_t *arg
             return FILE_HANDLE_BASE + i;
         }
     }
-    const Win32CachedAsset *asset = direct ? known : writable || exists ? NULL : cached_asset(files, log, native);
+    if (picture && !writable && !picture_asset) picture_asset = keep_picture(files->pictures, picture, native);
+    const Win32CachedAsset *asset = picture_asset ? picture_asset : direct ? known : writable || exists ? NULL
+        : cached_asset(files, log, native);
     if (direct) ++files->cache_hits;
     if (compare) {
         ++files->cached_path_calls[direct];

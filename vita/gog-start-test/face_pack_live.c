@@ -362,6 +362,9 @@ enum {
     DRAW_VERTEX_LIMIT = 0x0052e624, DRAW_LIGHT_LIMIT = 0x00ecc424,
     LIST_VERTICES = 8192, LIST_INDICES = 3 * LIST_VERTICES,
     VERIFY_LISTS = 128, VERIFY_LIST_FACES = 2048,
+    // 11.44: 2.6 ms on the emulator for each list, so the first six menu pictures of every start took 90 ms each. The packer is the same
+    // as in the race, which keeps the long check.
+    VERIFY_MENU_LISTS = 32, VERIFY_MENU_FACES = 256,
     LOCAL_FLAGS = (FACE_LIST_STACK_PREFIX - 0x54) / 4, LOCAL_PROCESSED = (FACE_LIST_STACK_PREFIX - 0x28) / 4,
     LOCAL_INDICES = (FACE_LIST_STACK_PREFIX - 0x1c) / 4, LOCAL_TOTAL = (FACE_LIST_STACK_PREFIX + 8) / 4,
 };
@@ -1326,7 +1329,8 @@ static void on_list_reference(uc_engine *uc, uint64_t address, uint32_t size, vo
     } else {
         ++check->lists;
         check->faces += list.faces;
-        if (check->lists < VERIFY_LISTS || check->faces < VERIFY_LIST_FACES) {
+        const bool race = check == &race_list_check;
+        if (check->lists < (race ? VERIFY_LISTS : VERIFY_MENU_LISTS) || check->faces < (race ? VERIFY_LIST_FACES : VERIFY_MENU_FACES)) {
             return;
         }
         check->active = true;

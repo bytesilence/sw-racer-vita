@@ -24,3 +24,4 @@ void race_native_worker_reset(void);
 RaceNativeResult race_native_worker_call(void *cpu, uint32_t target, uint16_t *sticky, uint16_t *control);
 RaceNativeResult race_native_worker_resume(void);
 void race_native_worker_report(FILE *report);
+size_t race_native_worker_stack_left(void);  // 11.46: bytes the running fiber has left, 0 outside a fiber

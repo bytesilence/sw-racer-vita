@@ -37,6 +37,7 @@ static inline int frame_image_page(uint32_t address)
 // Image memory of a covered range; NULL if it is not covered or runs past the end of its area.
 void *frame_image_pointer(uint32_t address, size_t bytes);
 uint32_t frame_image_generation(void);
+bool frame_image_tracing(void);  // marker frame-image-trace: no range of the image may be resolved ahead
 bool frame_image_page_writable(int page);  // scene or local page: CPU2 may write without a note
 
 // Game thread.
@@ -45,6 +46,9 @@ void frame_image_leave(void);
 void frame_image_forget(void);  // the page lists of the last course, only while the image is left    // stops noting; the live memory is complete after the last join
 void frame_image_protect(void);  // after the page table of the translations was rebuilt
 void frame_image_note_tick(uint32_t address, size_t bytes);
+// 11.46: a slow write of the value the memory holds already. True: nothing to write and nothing to note, the page stays closed. scene: CPU2
+// on the image, otherwise the game thread on the live memory (only while frame_image_tracking).
+bool frame_image_same_value(uint32_t address, const void *in, size_t bytes, bool scene);
 void frame_image_serial(bool serial);  // the next writes belong to a picture the game thread builds itself
 void frame_image_settle(void);  // before frame_image_handoff
 void frame_image_open_handoff(void);  // the other cores may copy

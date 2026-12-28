@@ -90,7 +90,9 @@ typedef struct {
 enum { BLEND_NONE, BLEND_REPLACE, BLEND_TEXTURE_ALPHA, BLEND_DECAL, BLEND_ADD, BLEND_MODULATE, BLEND_INTENSITY, BLEND_CLASSES };
 enum { ALPHA_CLASSES = 8 };  // 0: no test (functions 0, 8 and above), 1-7: the D3D compare that discards
 static ColorVariant color_variants[BLEND_CLASSES][ALPHA_CLASSES][2][2], uber_variant;  // ... [view distance][fog]
-static GLuint color_vertex_shader, bound_color_program;
+// color_vertex_source_shader (11.43): the same shader compiled from its source. vitaGL takes the bindings of a fragment shader that it
+// compiles from the vertex shader of the program, and a vertex shader from the memory card has none. 0 until something is compiled.
+static GLuint color_vertex_shader, color_vertex_source_shader, bound_color_program;
 static unsigned draw_blend, draw_alpha_function;
 static bool draw_fog;
 static bool shader_uber;
@@ -98,6 +100,7 @@ static bool shader_uber;
 // run compares both on nearly the same picture (set by the render thread at the capture of 95NN, cleared at 96NN).
 static bool shader_photo_pairs, shader_uber_frame;
 static FILE *shader_log;
+static const char *color_vertex_source;
 static unsigned shader_variants_built, shader_variants_failed, shader_switches;
 static uint64_t shader_compile_us;
 
@@ -133,11 +136,11 @@ static void upload_color_uniform(unsigned slot, GLint location)
     }
 }
 
-static bool link_color_variant(ColorVariant *variant, GLuint fragment, FILE *log)
+static bool link_color_variant(ColorVariant *variant, GLuint vertex, GLuint fragment, FILE *log)
 {
     GLuint program = glCreateProgram();
     if (!program) return false;
-    glAttachShader(program, color_vertex_shader);
+    glAttachShader(program, vertex);
     glAttachShader(program, fragment);
     glBindAttribLocation(program, 0, "aPosition");
     glBindAttribLocation(program, 1, "aDiffuse");
@@ -176,7 +179,6 @@ typedef struct {
     uint32_t magic, format, length, checksum;
     uint64_t hash;
 } ShaderCacheHeader;
-static const char *color_vertex_source;
 static unsigned shader_cache_loaded, shader_cache_stored, shader_cache_rejected;
 static uint8_t shader_cache_buffer[SHADER_CACHE_BYTES];
 
@@ -187,15 +189,22 @@ static uint64_t shader_cache_mix(uint64_t hash, const void *data, size_t bytes)
     return hash;
 }
 
-static uint64_t shader_cache_hash(const char *fragment_source)
+static uint64_t shader_cache_hash(const char *vertex_source, const char *fragment_source)
 {
     uint64_t hash = shader_cache_mix(0xcbf29ce484222325ull, &(uint32_t){SHADER_CACHE_FORMAT}, sizeof(uint32_t));
-    hash = shader_cache_mix(hash, color_vertex_source, strlen(color_vertex_source) + 1);
+    hash = shader_cache_mix(hash, vertex_source, strlen(vertex_source) + 1);
     return shader_cache_mix(hash, fragment_source, strlen(fragment_source) + 1);
 }
 
-// A fragment shader from the stored binary, or 0 when there is none or it does not fit this source.
-static GLuint load_cached_fragment(const char *path, uint64_t hash)
+// kind: f a variant (fragment only), v and p the vertex and fragment shader of a whole program (ShaderPair).
+static const char *shader_cache_path(char path[96], char kind, uint64_t hash)
+{
+    snprintf(path, 96, SHADER_CACHE_DIRECTORY "/%c-%016" PRIx64 ".bin", kind, hash);
+    return path;
+}
+
+// A shader from the stored binary, or 0 when there is none or it does not fit this source.
+static GLuint load_cached_shader(const char *path, uint64_t hash, GLenum type)
 {
     const SceUID file = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (file < 0) return 0;
@@ -212,12 +221,12 @@ static GLuint load_cached_fragment(const char *path, uint64_t hash)
         sceIoRemove(path);
         return 0;
     }
-    const GLuint shader = glCreateShader(GL_FRAGMENT_SHADER);
+    const GLuint shader = glCreateShader(type);
     if (shader) glShaderBinary(1, &shader, 0, binary, (GLsizei)header.length);
     return shader;
 }
 
-static void store_cached_fragment(const char *path, uint64_t hash, GLuint fragment)
+static void store_cached_shader(const char *path, uint64_t hash, GLuint shader)
 {
     static bool directory;
     if (!directory) {
@@ -227,11 +236,11 @@ static void store_cached_fragment(const char *path, uint64_t hash, GLuint fragme
     // vglGetShaderBinary writes without a size check: the size first (with no buffer vitaGL serialises into a copy it
     // keeps, a few KB once per variant and source change), then the binary itself.
     GLsizei length = 0;
-    vglGetShaderBinary(fragment, 0, &length, NULL);
+    vglGetShaderBinary(shader, 0, &length, NULL);
     ShaderCacheHeader header = {SHADER_CACHE_MAGIC, SHADER_CACHE_FORMAT, 0, 0, hash};
     if (length <= 0 || (size_t)length > sizeof(shader_cache_buffer) - sizeof(header)) return;
     uint8_t *binary = shader_cache_buffer + sizeof(header);
-    vglGetShaderBinary(fragment, length, &length, binary);
+    vglGetShaderBinary(shader, length, &length, binary);
     header.length = (uint32_t)length;
     header.checksum = (uint32_t)shader_cache_mix(0xcbf29ce484222325ull, binary, header.length);
     memcpy(shader_cache_buffer, &header, sizeof(header));
@@ -248,6 +257,60 @@ static void store_cached_fragment(const char *path, uint64_t hash, GLuint fragme
     }
     sceIoRemove(path);
     if (sceIoRename(temporary, path) >= 0) ++shader_cache_stored;
+}
+#endif
+
+// 11.43: both shaders of a program. Until 11.42 the color program and the depth reader were compiled at every start (four shaders of
+// about 0.15 s and more); now they come from the memory card like the variants. Marker shader-pairs-compile: compiled as until 11.42.
+typedef struct {
+    GLuint vertex, fragment;
+    uint64_t hash;
+    bool cached;
+} ShaderPair;
+static bool shader_pairs_cached;
+
+static bool open_shader_pair(ShaderPair *pair, const char *vertex_source, const char *fragment_source, bool from_card, FILE *log)
+{
+    *pair = (ShaderPair){0};
+#if VITA_GOG_RACE_PLAY
+    char path[96];
+    pair->hash = shader_cache_hash(vertex_source, fragment_source);
+    if (from_card) {
+        pair->vertex = load_cached_shader(shader_cache_path(path, 'v', pair->hash), pair->hash, GL_VERTEX_SHADER);
+        if (pair->vertex) pair->fragment = load_cached_shader(shader_cache_path(path, 'p', pair->hash), pair->hash, GL_FRAGMENT_SHADER);
+        pair->cached = pair->vertex && pair->fragment;
+        if (pair->cached) return true;
+        if (pair->vertex) glDeleteShader(pair->vertex);
+        pair->vertex = 0;
+    }
+#else
+    (void)from_card;
+#endif
+    pair->vertex = compile_shader(log, GL_VERTEX_SHADER, vertex_source);
+    pair->fragment = compile_shader(log, GL_FRAGMENT_SHADER, fragment_source);
+    return pair->vertex && pair->fragment;
+}
+
+// After the link: vitaGL compiles there.
+static void keep_shader_pair(const ShaderPair *pair)
+{
+#if VITA_GOG_RACE_PLAY
+    char path[96];
+    if (pair->cached) return;
+    store_cached_shader(shader_cache_path(path, 'v', pair->hash), pair->hash, pair->vertex);
+    store_cached_shader(shader_cache_path(path, 'p', pair->hash), pair->hash, pair->fragment);
+#else
+    (void)pair;
+#endif
+}
+
+#if VITA_GOG_RACE_PLAY
+static void forget_shader_pair(uint64_t hash)
+{
+    char path[96];
+    sceIoRemove(shader_cache_path(path, 'v', hash));
+    sceIoRemove(shader_cache_path(path, 'p', hash));
+    ++shader_cache_rejected;
 }
 #endif
 
@@ -309,12 +372,12 @@ static bool build_color_variant(ColorVariant *variant, unsigned blend, unsigned 
     const uint64_t began = sceKernelGetProcessTimeWide();
     bool okay = false, cached = false;
 #if VITA_GOG_RACE_PLAY
-    const uint64_t hash = shader_cache_hash(source);
+    const uint64_t hash = shader_cache_hash(color_vertex_source, source);
     char path[96];
-    snprintf(path, sizeof(path), SHADER_CACHE_DIRECTORY "/f-%016" PRIx64 ".bin", hash);
-    const GLuint stored = load_cached_fragment(path, hash);
+    shader_cache_path(path, 'f', hash);
+    const GLuint stored = load_cached_shader(path, hash, GL_FRAGMENT_SHADER);
     if (stored) {
-        okay = cached = link_color_variant(variant, stored, shader_log);
+        okay = cached = link_color_variant(variant, color_vertex_shader, stored, shader_log);
         glDeleteShader(stored);
         if (okay) {
             ++shader_cache_loaded;
@@ -325,10 +388,12 @@ static bool build_color_variant(ColorVariant *variant, unsigned blend, unsigned 
     }
 #endif
     if (!okay) {
-        const GLuint fragment = compile_shader(shader_log, GL_FRAGMENT_SHADER, source);
-        okay = fragment && link_color_variant(variant, fragment, shader_log);
+        if (!color_vertex_source_shader)
+            color_vertex_source_shader = compile_shader(shader_log, GL_VERTEX_SHADER, color_vertex_source);
+        const GLuint fragment = color_vertex_source_shader ? compile_shader(shader_log, GL_FRAGMENT_SHADER, source) : 0;
+        okay = fragment && link_color_variant(variant, color_vertex_source_shader, fragment, shader_log);
 #if VITA_GOG_RACE_PLAY
-        if (okay) store_cached_fragment(path, hash, fragment);
+        if (okay) store_cached_shader(path, hash, fragment);
 #endif
         if (fragment) glDeleteShader(fragment);
     }
@@ -367,9 +432,33 @@ static void prepare_color_draw(void)
     }
 }
 
-static bool build_color_program(VitaGraphics *graphics, FILE *log)
+static ShaderPair color_pair;
+
+#if VITA_GOG_RACE_PLAY
+// The stored pair links but does not draw the test picture: away with it and with everything linked to it.
+static void drop_color_pair(FILE *log)
+{
+    fputs("graphics_color_pair=rejected\n", log);
+    glUseProgram(0);
+    bound_color_program = 0;
+    forget_shader_pair(color_pair.hash);
+    ColorVariant *const variants = &color_variants[0][0][0][0];
+    for (unsigned i = 0; i < sizeof(color_variants) / sizeof(*variants); ++i)
+        if (variants[i].program) glDeleteProgram(variants[i].program);
+    memset(color_variants, 0, sizeof(color_variants));
+    if (uber_variant.program) glDeleteProgram(uber_variant.program);
+    uber_variant = (ColorVariant){0};
+    if (color_vertex_shader) glDeleteShader(color_vertex_shader);
+    if (color_vertex_source_shader && color_vertex_source_shader != color_vertex_shader) glDeleteShader(color_vertex_source_shader);
+    color_vertex_shader = color_vertex_source_shader = 0;
+    shader_variants_built = shader_variants_failed = 0;
+}
+#endif
+
+static bool build_color_program(VitaGraphics *graphics, FILE *log, bool from_card)
 {
     shader_log = log;
+    const uint64_t pair_began = sceKernelGetProcessTimeWide();
 #if VITA_GOG_RACE_PLAY
     shader_uber = sceIoRemove("ux0:/data/SW_RACER/shader-uber.txt") >= 0;
     shader_photo_pairs = sceIoRemove("ux0:/data/SW_RACER/shader-photo-pairs.txt") >= 0;
@@ -476,13 +565,15 @@ static bool build_color_program(VitaGraphics *graphics, FILE *log)
 #endif
         "  gl_FragColor = color;\n"
         "}\n";
-#if VITA_GOG_RACE_PLAY
     color_vertex_source = vertex_source;
-#endif
-    color_vertex_shader = compile_shader(log, GL_VERTEX_SHADER, vertex_source);
-    GLuint fragment = compile_shader(log, GL_FRAGMENT_SHADER, fragment_source);
-    const bool linked = color_vertex_shader && fragment && link_color_variant(&uber_variant, fragment, log);
-    if (fragment) glDeleteShader(fragment);
+    const bool opened = open_shader_pair(&color_pair, vertex_source, fragment_source, from_card, log);
+    color_vertex_shader = color_pair.vertex;
+    color_vertex_source_shader = color_pair.cached ? 0 : color_pair.vertex;
+    const bool linked = opened && link_color_variant(&uber_variant, color_pair.vertex, color_pair.fragment, log);
+    if (linked) keep_shader_pair(&color_pair);
+    if (color_pair.fragment) glDeleteShader(color_pair.fragment);
+    fprintf(log, "graphics_color_pair linked=%u cached=%u us=%" PRIu64 "\n", linked, color_pair.cached,
+        sceKernelGetProcessTimeWide() - pair_began);
     if (!linked) return false;
     const GLint *where = uber_variant.location;
     if (where[CU_INVERSE_EXTENT] < 0 || where[CU_SCREEN_OFFSET] < 0 || where[CU_TEXTURE_BLEND] < 0
@@ -1152,6 +1243,18 @@ static bool draw_streamed(const VitaGraphicsVertex *vertices, unsigned vertex_co
 }
 #endif
 
+// 11.43: vitaGL shows its logo from vglInit to the first drawing and then fades it out for a second; the game waits that long. Marker
+// vitagl-logo-off: no logo, as with a vitaGL built with NO_SPLASHSCREEN=1.
+static bool vitagl_logo = true;
+#if VITA_GOG_RACE_PLAY
+void __real_invoke_splashscreen(void);
+void __wrap_invoke_splashscreen(void);
+void __wrap_invoke_splashscreen(void)
+{
+    if (vitagl_logo) __real_invoke_splashscreen();
+}
+#endif
+
 bool vita_graphics_open(VitaGraphics *graphics, FILE *log)
 {
 #if VITA_GOG_RACE_PLAY
@@ -1166,13 +1269,31 @@ bool vita_graphics_open(VitaGraphics *graphics, FILE *log)
     fflush(log);
     graphics->width = WIN32_DESKTOP_WIDTH;
     graphics->height = WIN32_DESKTOP_HEIGHT;
+    const uint64_t began = sceKernelGetProcessTimeWide();
+#if VITA_GOG_RACE_PLAY
+    vitagl_logo = sceIoRemove("ux0:/data/SW_RACER/vitagl-logo-off.txt") < 0;
+    shader_pairs_cached = sceIoRemove("ux0:/data/SW_RACER/shader-pairs-compile.txt") < 0;
+#endif
     vglSetCircularPoolSize(4 * 1024 * 1024);
     GLboolean initialized = vglInitWithCustomSizes(1024 * 1024, graphics->width, graphics->height,
         24 * 1024 * 1024, 32 * 1024 * 1024, 0, 0, SCE_GXM_MULTISAMPLE_NONE);
     const GLubyte *renderer = glGetString(GL_RENDERER);
     fprintf(log, "gpu_backend=vitaGL init_status=%u renderer=%s\n", (unsigned)initialized,
         renderer != NULL ? (const char *)renderer : "-");
-    if (renderer == NULL || !build_color_program(graphics, log) || !verify_color_program(graphics, log)) {
+    const uint64_t ready = sceKernelGetProcessTimeWide();
+    bool okay = renderer != NULL && build_color_program(graphics, log, shader_pairs_cached);
+    const uint64_t built = sceKernelGetProcessTimeWide();
+    okay = okay && verify_color_program(graphics, log);
+#if VITA_GOG_RACE_PLAY
+    if (!okay && renderer != NULL && color_pair.cached) {
+        drop_color_pair(log);
+        okay = build_color_program(graphics, log, false) && verify_color_program(graphics, log);
+    }
+#endif
+    // verify: the first drawing waits for the end of the vitaGL logo, which fades out for a second.
+    fprintf(log, "graphics_open_times init_us=%" PRIu64 " programs_us=%" PRIu64 " verify_us=%" PRIu64 " logo=%u\n", ready - began,
+        built - ready, sceKernelGetProcessTimeWide() - built, vitagl_logo);
+    if (!okay) {
         fputs("error=verify_vitagl_backend\n", log);
         return false;
     }
@@ -1497,6 +1618,7 @@ static struct {
     const volatile uint8_t *row;
 } packed_depth[2];
 static GLuint depth_program;
+static uint64_t depth_pair_hash;  // of a program from the memory card, 0 for a compiled one
 
 void vita_graphics_depth_close(void)
 {
@@ -1534,26 +1656,31 @@ static bool open_depth_atlas(FILE *log)
         "    gl_FragColor = vec4(v - hi * 256.0, hi, 0.0, 255.0) / 255.0;\n"
         "}\n";
     if (depth_program) return true;
-    const GLuint vertex = compile_shader(log, GL_VERTEX_SHADER, vertex_source);
-    const GLuint fragment = compile_shader(log, GL_FRAGMENT_SHADER, fragment_source);
+    const uint64_t began = sceKernelGetProcessTimeWide();
+    ShaderPair pair;
     GLuint program = 0;
-    if (vertex && fragment) {
+    if (open_shader_pair(&pair, vertex_source, fragment_source, shader_pairs_cached, log)) {
         program = glCreateProgram();
-        glAttachShader(program, vertex);
-        glAttachShader(program, fragment);
+        glAttachShader(program, pair.vertex);
+        glAttachShader(program, pair.fragment);
         glBindAttribLocation(program, 0, "aSample");
         glLinkProgram(program);
     }
-    glDeleteShader(vertex);
-    glDeleteShader(fragment);
     GLint linked = GL_FALSE;
     if (program) glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (linked) keep_shader_pair(&pair);
+    else if (pair.cached) forget_shader_pair(pair.hash);
+    if (pair.vertex) glDeleteShader(pair.vertex);
+    if (pair.fragment) glDeleteShader(pair.fragment);
+    fprintf(log, "graphics_depth_pair linked=%d cached=%u us=%" PRIu64 "\n", (int)linked, pair.cached,
+        sceKernelGetProcessTimeWide() - began);
     if (!linked || !vita_graphics_target_open(&depth_atlas, log, VITA_DEPTH_SAMPLES, DEPTH_ATLAS_HEIGHT)) {
         if (program) glDeleteProgram(program);
         fputs("gpu_depth_atlas=unavailable\n", log);
         return false;
     }
     depth_program = program;
+    depth_pair_hash = pair.cached ? pair.hash : 0;
     glUseProgram(program);
     bound_color_program = 0;
     glUniform1i(glGetUniformLocation(program, "uDepth"), 0);
@@ -1804,6 +1931,12 @@ static void calibrate_depth(const VitaGraphics *graphics, VitaGraphicsTarget *ta
     fprintf(log, "depth_validation gpu=%u:%u,%u,%u,%u cpu=%u:%u,%u,%u usable=%u reader=%s flip_y=%u\n",
         gpu_ok, gpu[0], gpu[1], gpu[2], gpu[3], cpu_ok, cpu[0], cpu[1], cpu[2],
         target->depth_verified, target->depth_cpu ? "cpu" : "gpu", target->depth_invert_y);
+    // The program puts 4660 into the fourth point. Without it the stored one does not work here: the next start compiles again.
+    if (depth_pair_hash && !(gpu_ok && gpu[3] == 4660)) {
+        fputs("graphics_depth_pair=rejected\n", log);
+        forget_shader_pair(depth_pair_hash);
+        depth_pair_hash = 0;
+    }
     if (linear && target->depth_verified && !target->depth_cpu && open_packed_depth(log)) {
         uint16_t reference[4], packed[4];
         uint64_t wait_submission = 0, wait_fence = 0;

@@ -129,6 +129,105 @@ static inline uint32_t nx_view_rd32(uint32_t a) { uint32_t v; NX_VIEW_READ(a, &v
 static inline void nx_view_wr8(uint32_t a, uint8_t v) { NX_VIEW_WRITE(a, &v, sizeof(v)); }
 static inline void nx_view_wr32(uint32_t a, uint32_t v) { NX_VIEW_WRITE(a, &v, sizeof(v)); }
 
+// 11.45: rep movs and rep stos, page by page instead of element by element (generator: REP_TEXT). The direction flag is always clear here:
+// no translation contains std, and none starts while it is set. As before, an element on a slow page or across a page border takes the
+// slow path alone, and the pages are looked up again after it: it may have made them fast (frame_image.c notes the first write to a
+// page, CPU2 gets its own copy). A target less than its size above the source repeats a pattern: element by element, never memcpy.
+#if RACE_NATIVE_SHADOW
+#define NX_READ_OFFSET(a) ((void)(a), (uintptr_t)1)  // the shadow run notes every access
+#define NX_WRITE_OFFSET(a) ((void)(a), (uintptr_t)1)
+#elif RACE_NATIVE_WORKER
+static inline uintptr_t nx_read_offset(uint32_t a) { return race_native_worker_page[a >> 12] & ~(uintptr_t)2; }
+static inline uintptr_t nx_write_offset(uint32_t a)
+{
+    const uintptr_t offset = race_native_worker_page[a >> 12];
+    return offset & 2 ? 1 : offset;
+}
+#define NX_READ_OFFSET(a) nx_read_offset(a)
+#define NX_WRITE_OFFSET(a) nx_write_offset(a)
+#else
+#define NX_READ_OFFSET(a) race_native_page[(a) >> 12]
+#define NX_WRITE_OFFSET(a) race_native_write_page[(a) >> 12]
+#endif
+#define NX_REP_FUNC static __attribute__((noinline, unused))
+enum { NX_REP_CALL_BYTES = 32 };  // below it a call of memcpy or memset costs more than the loop
+
+static inline __attribute__((always_inline)) uint32_t nx_page_left(uint32_t a) { return 4096u - (a & 4095u); }
+
+static inline __attribute__((always_inline)) void nx_rep_copy(uint32_t to, uint32_t from, uint32_t count, const uint32_t size)
+{
+    while (count) {
+        const uintptr_t in = NX_READ_OFFSET(from), out = NX_WRITE_OFFSET(to);
+        uint32_t n = 0;
+        if (__builtin_expect(!((in | out) & 1), 1)) {
+            const uint32_t left = nx_page_left(from) < nx_page_left(to) ? nx_page_left(from) : nx_page_left(to);
+            n = left / size < count ? left / size : count;
+        }
+        if (!n) {
+            uint32_t value = 0;
+            nx_read(from, &value, size);
+            nx_write(to, &value, size);
+            n = 1;
+        } else {
+            const uint8_t *source = (const uint8_t *)((uintptr_t)from + in);
+            uint8_t *target = (uint8_t *)((uintptr_t)to + out);
+            const uint32_t bytes = n * size;
+            if (bytes >= NX_REP_CALL_BYTES && (uintptr_t)target - (uintptr_t)source >= bytes
+                && (uintptr_t)source - (uintptr_t)target >= bytes) memcpy(target, source, bytes);
+            else for (uint32_t i = 0; i < bytes; i += size) {
+                uint32_t value;
+                __builtin_memcpy(&value, source + i, size);
+                __builtin_memcpy(target + i, &value, size);
+            }
+        }
+        to += n * size;
+        from += n * size;
+        count -= n;
+    }
+}
+
+static inline __attribute__((always_inline)) void nx_rep_fill(uint32_t to, uint32_t value, uint32_t count, const uint32_t size)
+{
+    const uint8_t low = (uint8_t)value;
+    const bool plain = size == 1 || (size == 2 ? (value & 0xffff) == low * 0x101u : value == low * 0x01010101u);
+    while (count) {
+        const uintptr_t out = NX_WRITE_OFFSET(to);
+        uint32_t n = 0;
+        if (__builtin_expect(!(out & 1), 1)) n = nx_page_left(to) / size < count ? nx_page_left(to) / size : count;
+        if (!n) {
+            nx_write(to, &value, size);
+            n = 1;
+        } else {
+            uint8_t *target = (uint8_t *)((uintptr_t)to + out);
+            const uint32_t bytes = n * size;
+            if (plain && bytes >= NX_REP_CALL_BYTES) memset(target, low, bytes);
+            else for (uint32_t i = 0; i < bytes; i += size) __builtin_memcpy(target + i, &value, size);
+        }
+        to += n * size;
+        count -= n;
+    }
+}
+
+NX_REP_FUNC void nx_rep_movs1(uint32_t to, uint32_t from, uint32_t count) { nx_rep_copy(to, from, count, 1); }
+NX_REP_FUNC void nx_rep_movs2(uint32_t to, uint32_t from, uint32_t count) { nx_rep_copy(to, from, count, 2); }
+NX_REP_FUNC void nx_rep_movs4(uint32_t to, uint32_t from, uint32_t count) { nx_rep_copy(to, from, count, 4); }
+NX_REP_FUNC void nx_rep_stos1(uint32_t to, uint32_t value, uint32_t count) { nx_rep_fill(to, value, count, 1); }
+NX_REP_FUNC void nx_rep_stos2(uint32_t to, uint32_t value, uint32_t count) { nx_rep_fill(to, value, count, 2); }
+NX_REP_FUNC void nx_rep_stos4(uint32_t to, uint32_t value, uint32_t count) { nx_rep_fill(to, value, count, 4); }
+// The registers go in as values: a pointer to c would keep all registers of the function in memory.
+#define NX_REP_MOVS(size) do { \
+    if (c->ecx) { \
+        nx_rep_movs##size(c->edi, c->esi, c->ecx); \
+        c->esi += c->ecx * size##u; c->edi += c->ecx * size##u; c->ecx = 0; \
+    } \
+} while (0)
+#define NX_REP_STOS(size) do { \
+    if (c->ecx) { \
+        nx_rep_stos##size(c->edi, c->eax, c->ecx); \
+        c->edi += c->ecx * size##u; c->ecx = 0; \
+    } \
+} while (0)
+
 typedef struct {
     uint32_t address;
     void (*run)(CPU *);
@@ -324,12 +423,29 @@ void race_worker_leave(void *cpu, uint32_t address);
 #define NX_ICALL(t, r) NX_OLD_CALL(t, r)
 #else
 void (*race_native_indirect(uint32_t target))(CPU *);
+#if RACE_NATIVE_WORKER
+// 11.46: about 150 of the 160 hand-overs of a picture were Direct3D calls: two fiber switches and a turn of the dispatcher each. The same
+// C function runs from here, on the fiber (race_tick.c). False: not one of its methods or it refused, the dispatcher takes the call.
+bool race_worker_host_call(void *cpu, uint32_t target);
+enum { NX_HOST_CODE = 0x50002000 };
+#define NX_ICALL(t, r) do { \
+    const uint32_t nx_it = (t); \
+    bool nx_done = false; \
+    if (nx_it >= NX_HOST_CODE) { NX_SYNC_OUT(); nx_done = race_worker_host_call(g, nx_it); NX_SYNC_IN(); } \
+    if (!nx_done) { \
+        void (*const nx_run)(CPU *) = race_native_indirect(nx_it); \
+        if (nx_run) { NX_SYNC_OUT(); nx_run(g); NX_SYNC_IN(); } \
+        else NX_OLD_CALL(nx_it, (r)); \
+    } \
+} while (0)
+#else
 #define NX_ICALL(t, r) do { \
     const uint32_t nx_it = (t); \
     void (*const nx_run)(CPU *) = race_native_indirect(nx_it); \
     if (nx_run) { NX_SYNC_OUT(); nx_run(g); NX_SYNC_IN(); } \
     else NX_OLD_CALL(nx_it, (r)); \
 } while (0)
+#endif
 #endif
 
 static inline double nx_ring_pop(CPU *g, int *top, unsigned *valid)

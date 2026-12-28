@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 import zlib
 from pathlib import Path
 
+import x87_helpers
+
 
 START = 0x445991
 END = 0x445A05
@@ -467,7 +469,7 @@ def compile_tick(exe, symbols, profile, checkout, out, mode, extra_roots=frozens
                   f"    return page >= 0x{start:x} && page <= 0x{end:x} && tick_pages[page-0x{start:x}]",
                   f"        && tick_pages[page-0x{start:x}](c);", "}"])
     update(out / "table.c", "\n".join(table) + "\n")
-    cpu = (checkout / "runtime/recomp32_cpu/cpu.h").read_text()
+    cpu = x87_helpers.correct((checkout / "runtime/recomp32_cpu/cpu.h").read_text())
     cpu = re.sub(r"return \*\(uint(8|16|32)_t\s*\*\)\(uintptr_t\)a;",
                  r"uint\1_t v; race_tick_read_operand(a, &v, sizeof(v)); return v;", cpu)
     cpu = re.sub(r"\*\(uint(8|16|32)_t\s*\*\)\(uintptr_t\)a = v;",

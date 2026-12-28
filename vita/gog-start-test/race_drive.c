@@ -198,8 +198,9 @@ static bool scene_diff;
 static bool pod_close_photos;
 static bool preview_photos;
 static bool preview_racers;
-// Point 9 diagnostic (08.85, marker postrace-noflush): keep the guest translation cache at a translated race teardown.
-static bool postrace_noflush;
+// 11.43: at a race transition the emulator keeps its translated code (race_tick.c). Marker jit-flush-race: emptied, as until 11.42.
+static bool keep_jit = true;
+static bool first_menu = true;  // marker first-menu-emulated: false
 // The trace of the first bridges after a race transition (08.85) flushed every line: ≈ 5 s of slow pictures. Only with its marker.
 static bool transition_trace;
 static unsigned countdown_fills, race_view_load;
@@ -208,9 +209,16 @@ static bool flicker_capture, flicker_watch, race_photos;
 static unsigned photo_progress[8], photo_progress_count, photo_next, photo_pair;
 static unsigned flicker_watch_stop_bp;
 static bool boonta_tick_profile, boonta_tick_sampled, boonta_contact_reference, boonta_native_connection;
-static bool native_collision_tree, native_collision_box, profile_initial_tick_checks;
+static bool profile_initial_tick_checks;
 static bool prerelease_tick_requested;
 static bool menu_tick_trial, menu_tick_play;
+static bool load_models;  // 11.38, marker load-models-emulated: model and sprite loader under the emulator as until 11.37
+static bool load_scene;  // 11.43, marker load-scene-emulated: the pass over all new models under the emulator as until 11.42
+static bool load_free;  // 11.43, marker load-free-emulated: the release of the old models under the emulator as until 11.42
+static bool load_settings;  // 11.44, marker load-settings-emulated: the settings pages at the start under the emulator as until 11.43
+static bool load_tick;  // 11.49, marker load-tick-emulated: the tick in which a course loads under the emulator as until 11.48
+static bool load_tga;  // 11.42, marker load-tga-emulated: TGA pictures under the emulator as until 11.41
+static bool load_sampled;  // 11.42, markers load-sampled and menu-outside: where the time of each picture over 0.7 s goes (race_tick_load_profile)
 static bool load_islands;  // 10.29, marker load-islands-off: the loader under the emulator as until 10.28
 static uint64_t race_load_at;
 static LinkedVehicleTest linked_vehicle_test;
@@ -492,9 +500,14 @@ bool race_drive_transition_trace(void)
     return transition_trace;
 }
 
-bool race_drive_postrace_noflush(void)
+bool race_drive_keep_jit(void)
 {
-    return postrace_noflush;
+    return keep_jit;
+}
+
+bool race_drive_first_menu(void)
+{
+    return first_menu;
 }
 
 bool race_drive_menu_tick_trial(void)
@@ -510,6 +523,41 @@ bool race_drive_menu_tick_play(void)
 bool race_drive_load_islands(void)
 {
     return load_islands;
+}
+
+bool race_drive_load_models(void)
+{
+    return load_models;
+}
+
+bool race_drive_load_tga(void)
+{
+    return load_tga;
+}
+
+bool race_drive_load_scene(void)
+{
+    return load_scene;
+}
+
+bool race_drive_load_free(void)
+{
+    return load_free;
+}
+
+bool race_drive_load_settings(void)
+{
+    return load_settings;
+}
+
+bool race_drive_load_tick(void)
+{
+    return load_tick;
+}
+
+bool race_drive_load_sampled(void)
+{
+    return load_sampled;
 }
 
 bool race_drive_postrace_exit_ready(void)
@@ -894,16 +942,6 @@ int32_t race_drive_menu_sample_screen(void)
 bool race_drive_boonta_native_connection(void)
 {
     return boonta_native_connection;
-}
-
-bool race_drive_native_collision_tree(void)
-{
-    return native_collision_tree;
-}
-
-bool race_drive_native_collision_box(void)
-{
-    return native_collision_box;
 }
 
 bool race_drive_profile_initial_tick_checks(void)
@@ -1571,6 +1609,12 @@ int32_t race_drive_menu_screen(uc_engine *uc)
     int32_t screen;
     return uc_mem_read(uc, HANGAR, &object, sizeof(object)) == UC_ERR_OK && object
         && uc_mem_read(uc, object + MENU_SCREEN, &screen, sizeof(screen)) == UC_ERR_OK ? screen : -1;
+}
+
+// The start counts as load 1 (on_race_load) and loads the menu; from load 2 on a load is a course until its first picture.
+int32_t race_drive_first_menu_screen(uc_engine *uc)
+{
+    return (loading_race && race_load_count != 1) || !race_load_count || racing_pod(uc, NULL) ? -1 : race_drive_menu_screen(uc);
 }
 
 // 18. Dezember diagnostic (Punkte 27 und 43, marker menu-scene-test holding "17" or "16"): the scene of a newly unlocked racer (17,
@@ -2962,7 +3006,6 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
     fprintf(log, "world_distance_mode=%s\n", view_distance_names[view_distance]);
 #endif
     boonta_native_connection = true;
-    native_collision_tree = true;
     // Defaults of the normal game. Until 10.22 these lines stood in the block below and only test runs had them.
     sceIoRemove("ux0:/data/SW_RACER/prestart-parallel.txt");
     prestart_parallel = sceIoRemove("ux0:/data/SW_RACER/prestart-cpu1.txt") < 0;  // 10.19: CPU2 from the camera flight on
@@ -2975,7 +3018,14 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
     menu_tick_play = sceIoRemove("ux0:/data/SW_RACER/menu-tick-off.txt") < 0 && !gog_headless_benchmark;
     fprintf(log, "menu_tick=%u\n", menu_tick_play);
     load_islands = sceIoRemove("ux0:/data/SW_RACER/load-islands-off.txt") < 0;
-    fprintf(log, "load_islands=%u\n", load_islands);
+    load_models = sceIoRemove("ux0:/data/SW_RACER/load-models-emulated.txt") < 0;
+    load_tga = sceIoRemove("ux0:/data/SW_RACER/load-tga-emulated.txt") < 0;
+    load_scene = sceIoRemove("ux0:/data/SW_RACER/load-scene-emulated.txt") < 0;
+    load_free = sceIoRemove("ux0:/data/SW_RACER/load-free-emulated.txt") < 0;
+    load_settings = sceIoRemove("ux0:/data/SW_RACER/load-settings-emulated.txt") < 0;
+    load_tick = sceIoRemove("ux0:/data/SW_RACER/load-tick-emulated.txt") < 0;
+    fprintf(log, "load_islands=%u load_models=%u load_tga=%u load_scene=%u load_free=%u load_settings=%u load_tick=%u\n", load_islands,
+        load_models, load_tga, load_scene, load_free, load_settings, load_tick);
     menu_dpad_cursor = sceIoRemove("ux0:/data/SW_RACER/menu-dpad-cursor.txt") >= 0;
     fprintf(log, "menu_dpad_cursor=%u\n", menu_dpad_cursor);
     // Punkt 12 (10.40): Renn-HUD über die ganze Breite (wide_view.c), auch im normalen Spiel. Marker hud-wide-off: HUD im
@@ -2992,6 +3042,13 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
     menu_sampled = sceIoRemove("ux0:/data/SW_RACER/menu-sampled.txt") >= 0;
     if (menu_sampled) fputs("menu_sampled=enabled\n", log);
     menu_outside = sceIoRemove("ux0:/data/SW_RACER/menu-outside.txt") >= 0;
+    // As menu-sampled, but through the whole session: it does not end with the first course. Needs menu-outside as well, which has to
+    // be there before Unicorn opens (configure_guest_pc_profile).
+    load_sampled = sceIoRemove("ux0:/data/SW_RACER/load-sampled.txt") >= 0;
+    if (load_sampled) {
+        menu_sampled = true;
+        fprintf(log, "load_sampled=%s\n", menu_outside ? "enabled" : "needs_menu_outside");
+    }
     if (gog_isolated_saves) {
         const bool world_reference = sceIoRemove("ux0:/data/SW_RACER/boonta-world-reference.txt") >= 0;
         const bool world_empty = sceIoRemove("ux0:/data/SW_RACER/boonta-world-empty.txt") >= 0;
@@ -3038,8 +3095,10 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
         full_reference = sceIoRemove("ux0:/data/SW_RACER/world-full-reference.txt") >= 0;
         sceIoRemove("ux0:/data/SW_RACER/postrace-fast.txt");
         if (sceIoRemove("ux0:/data/SW_RACER/postrace-off.txt") >= 0) postrace_fast = false;
-        postrace_noflush = sceIoRemove("ux0:/data/SW_RACER/postrace-noflush.txt") >= 0;
-        if (postrace_noflush) fputs("postrace_noflush=armed\n", log);
+        sceIoRemove("ux0:/data/SW_RACER/postrace-noflush.txt");
+        keep_jit = sceIoRemove("ux0:/data/SW_RACER/jit-flush-race.txt") < 0;
+        first_menu = sceIoRemove("ux0:/data/SW_RACER/first-menu-emulated.txt") < 0;
+        fprintf(log, "keep_jit=%u first_menu=%u\n", keep_jit, first_menu);
         flicker_capture = sceIoRemove("ux0:/data/SW_RACER/flicker-capture.txt") >= 0;
         if (flicker_capture) fputs("flicker_capture=armed\n", log);
         FILE *photo_file = fopen("ux0:/data/SW_RACER/race-photos.txt", "rb");
@@ -3077,27 +3136,21 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
         fprintf(log, "prestart_fast=%u postrace_fast=%u outside_race_native=%u\n", prestart_fast, postrace_fast, !outside_race_old);
         const bool reference_tick = sceIoRemove("ux0:/data/SW_RACER/tick-reference.txt") >= 0;
         const bool native_tick = sceIoRemove("ux0:/data/SW_RACER/tick-native-connection.txt") >= 0;
-        const bool native_tree = sceIoRemove("ux0:/data/SW_RACER/tick-collision-children.txt") >= 0;
         profile_initial_tick_checks = sceIoRemove("ux0:/data/SW_RACER/race-initial-checks.txt") >= 0;
         prerelease_tick_requested = !gog_headless_benchmark && profile_initial_tick_checks
             && sceIoRemove("ux0:/data/SW_RACER/race-early-checks.txt") >= 0;
         if (profile_initial_tick_checks)
             fprintf(log, "race_early_checks=%s\n", prerelease_tick_requested ? "countdown" : "reference");
-        native_collision_box = sceIoRemove("ux0:/data/SW_RACER/tick-collision-box.txt") >= 0;
-        fprintf(log, "tick_collision_box=%s\n", native_collision_box ? "checked" : "reference");
-        const bool original_tree = sceIoRemove("ux0:/data/SW_RACER/tick-collision-original.txt") >= 0;
-        if ((reference_tick && (native_tick || native_tree)) || (native_tree && original_tree)) {
+        if (reference_tick && native_tick) {
             fputs("tick_connection_error=conflicting_modes\n", log);
             return false;
         }
         boonta_native_connection = !reference_tick;
-        native_collision_tree = !reference_tick && !original_tree;
         if (boonta_world != BOONTA_WORLD_OFF) {
             fprintf(log, "boonta_world_mode=%s\n", world_empty ? "empty" : record_first ? "record" : "reference");
         }
     }
-    fprintf(log, "tick_connection=%s collision_children=%u\n",
-        boonta_native_connection ? "native" : "reference", native_collision_tree);
+    fprintf(log, "tick_connection=%s\n", boonta_native_connection ? "native" : "reference");
     // 11.27 (Punkt 44/19): also in the normal game, the old resident racer model blocks the direct menu way on the vehicle selection
     // (menu_direct_state screen=9 reason=retained_model; the preview pod itself is native since 09.36).
     // 11.28: the native preview pod (world_renderer.c) needs only the colour streams of resident_vram (vita_graphics.c), which hung on
@@ -3607,6 +3660,7 @@ static void report_waits(uc_engine *uc)
     if (previous && now - previous > SLOW_PICTURE_US)
         fprintf(report, "slow_picture us=%" PRIu64 " screen=%" PRId32 " race_load=%u at_us=%" PRIu64 "\n", now - previous,
             race_drive_menu_screen(uc), race_load_count, now);
+    if (load_sampled) race_tick_load_profile(!previous || now - previous > SLOW_PICTURE_US, race_drive_menu_screen(uc), race_load_count);
     previous = now;
     if (reported_load == race_load_count) return;
     reported_load = race_load_count;
@@ -3716,8 +3770,8 @@ void race_drive_present(uc_engine *uc, uint64_t graphics_us, uint64_t win32_us)
     const uint32_t manual_pod = benchmark ? 0 : racing_pod(uc, &manual_score);
     const bool race_active = manual_pod != 0 || input->drive_override;
     if (menu_sampled && !menu_sampling_finished) {
-        menu_sample_screen = !race_active && race_load_count <= 1 && screen > 0 ? screen : -1;
-        if (race_load_count >= 2) {
+        menu_sample_screen = !race_active && (race_load_count <= 1 || load_sampled) && screen > 0 ? screen : -1;
+        if (race_load_count >= 2 && !load_sampled) {
             menu_sampling_finished = true;
             menu_sample_screen = -1;
             race_tick_region_sampling_finished();

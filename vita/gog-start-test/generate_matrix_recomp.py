@@ -7,6 +7,8 @@ import sys
 import zlib
 from pathlib import Path
 
+import x87_helpers
+
 
 ROUTINES = {
     "matrix": (0x00493270, 0x0049330F),
@@ -365,7 +367,7 @@ def main():
         lifted = "\n".join(lines)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{routine}_lifted.c").write_text('#include "cpu.h"\n\n' + lifted + '\n')
-    shutil.copyfile(checkout / "runtime/recomp32_cpu/cpu.h", out / "cpu.h")
+    (out / "cpu.h").write_text(x87_helpers.correct((checkout / "runtime/recomp32_cpu/cpu.h").read_text()))
     shutil.copyfile(checkout / "LICENSE", out / "LICENSE")
 
 

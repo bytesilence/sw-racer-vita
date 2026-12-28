@@ -57,6 +57,7 @@ typedef struct {
 
 typedef struct Win32WaveCache Win32WaveCache;
 typedef struct Win32RaceSfx Win32RaceSfx;
+struct Win32PictureFiles;
 
 typedef struct {
     uint64_t open_us, miss_us, read_us, seek_us;
@@ -69,6 +70,7 @@ typedef struct {
     Win32File handles[WIN32_FILE_HANDLE_COUNT];
     Win32FileSearch searches[WIN32_FILE_SEARCH_COUNT];
     Win32CachedAsset assets[WIN32_ASSET_CACHE_COUNT];
+    struct Win32PictureFiles *pictures;  // 11.45
     unsigned cache_hits;
     bool benchmark_cached_paths;
     unsigned cached_path_calls[2], cached_path_mismatches;
@@ -89,8 +91,11 @@ typedef struct {
 typedef enum { WIN32_WAVE_FALLBACK, WIN32_WAVE_MISSING, WIN32_WAVE_READY } Win32WaveProbe;
 
 Win32WaveProbe win32_file_probe_wave(uc_engine *uc, Win32Files *files, uint32_t path, Win32WaveInfo *info, Win32WaveInfo **pending);
+Win32WaveProbe win32_file_search_wave(Win32Files *files, const char *folders, const char *name, Win32WaveInfo *info, unsigned *missing);
 void win32_file_remember_wave(Win32Files *files, Win32WaveInfo *pending, const Win32WaveInfo *info);
 void win32_files_save_wave_cache(Win32Files *files, FILE *log);
+void win32_files_report_pictures(const Win32Files *files, FILE *log);
+const uint8_t *win32_files_default_material(uint32_t *size);  // 11.45: NULL before the game opened it
 void win32_files_report_wave_io(Win32Files *files, FILE *log);
 void win32_files_report_cached_paths(const Win32Files *files, FILE *log, const char *stage);
 bool win32_file_read_wave(Win32Files *files, uint32_t handle, uint32_t offset, void *bytes, uint32_t size);

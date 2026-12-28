@@ -34,6 +34,7 @@ bool race_tick_hangar_present(int32_t screen, bool race);
 void race_tick_hangar_suspend(void);
 bool race_tick_menu_tick_active(void);
 void race_tick_load_report(unsigned load);
+void race_tick_load_profile(bool print, int32_t screen, unsigned load);  // 11.42, marker load-sampled; at each presented picture
 void race_tick_mesh_profile_report(void);
 void race_tick_track_generation(void);
 void race_tick_cost_report(void);
@@ -62,6 +63,10 @@ bool race_tick_scene_overlaps(RaceRegion region);
 bool race_tick_is_guest(const uc_engine *uc);
 // Point 11, stage B: hands the whole picture (scene, HUD, lists) to CPU2. False: the game thread draws it as before.
 bool race_tick_image_wanted(void);
+// 11.50: the game thread between the end of a picture on CPU2 and the copy for the next one (line frame_image_gap): time marks.
+typedef enum { HANDOFF_JOINED, HANDOFF_CHANGES, HANDOFF_TOUCHES, HANDOFF_FILL, HANDOFF_LOCK, HANDOFF_HUD, HANDOFF_BEGIN, HANDOFF_COPY,
+    HANDOFF_MARKS } HandoffMark;
+void race_tick_handoff_mark(HandoffMark mark);
 bool race_tick_image_begin(RaceTickBridge bridge, RaceTickDraw draw, void *user, uint32_t *resume);
 bool race_tick_scene_world_tick(bool enter);
 bool race_tick_scene_nearest(void);
@@ -79,6 +84,11 @@ void race_tick_region_sampling_finished(void);
 RaceSceneOuterStatus race_tick_scene_outer_status(void);
 bool race_tick_scene_skip_outer(uint32_t *resume);
 bool race_tick_scene_tail_producer(void);
+// 11.37, gog_start.c: calls of the loaders and the menus the dispatcher may run without the emulator. File and heap imports
+// everywhere, the DirectDraw methods only in menus while CPU2 draws nothing (race_tick.c menu_host_region).
+typedef enum { RACE_MENU_HOST_NONE, RACE_MENU_HOST_FILE_READ, RACE_MENU_HOST_HEAP, RACE_MENU_HOST_FILE, RACE_MENU_HOST_DRAW } RaceMenuHost;
+RaceMenuHost race_tick_direct_menu_host(uint32_t pc);
+bool race_tick_menu_host_allowed(void);
 bool race_tick_direct_host(uint32_t pc);  // gog_start.c: RaceTickDraw runs this host call without the emulator
 // CPU2 while it builds a whole picture: its image of the address for reading, else NULL.
 const void *race_tick_scene_image_read(uint32_t address, size_t bytes);
@@ -139,6 +149,8 @@ typedef struct {
 void race_tick_enable_memory_profile(void);
 RaceMemoryProfile race_tick_memory_profile(void);
 uc_err race_tick_map_draw_page(uc_engine *uc, uint32_t address, size_t bytes);
+void race_tick_surface_memory(uint32_t start, size_t size, void *bytes);  // win32_draw.c: new pixel memory, for the translations
+void race_tick_method_page(uint32_t start, void *bytes);  // win32_audio.c, win32_input.c: objects and method tables, for the translations
 uc_err race_tick_map_heap(uc_engine *uc, uint32_t base, uint32_t capacity, uint32_t start, uint32_t end);
 #endif
 RaceRegion race_tick_pending(void);
@@ -149,6 +161,7 @@ enum {
     RACE_OUTSIDE_IMPORT = 0x810000,
     RACE_OUTSIDE_DRAW = 0x820000,
     RACE_OUTSIDE_INPUT = 0x830000,
+    RACE_OUTSIDE_GAP = 0x840000,  // 11.41: translated code between the regions (frame_gap.c)
     RACE_OUTSIDE_FRAME_END = 0x8e0000,
     RACE_OUTSIDE_HOST = 0x8f0000,
 };

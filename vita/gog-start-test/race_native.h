@@ -16,7 +16,7 @@
 
 typedef enum { RACE_NATIVE_OFF, RACE_NATIVE_SHADOW, RACE_NATIVE_TIME, RACE_NATIVE_ON } RaceNativeMode;
 
-enum { RACE_NATIVE_CODE_LOW = 0x00401000, RACE_NATIVE_CODE_HIGH = 0x004AB800 };
+enum { RACE_NATIVE_CODE_LOW = 0x401000, RACE_NATIVE_CODE_HIGH = 0x004AB800 };
 
 // Entry flags (generate_native_functions.py): the dispatcher handles the entry
 // address itself and enters the translation afterwards; the translation may
@@ -67,6 +67,7 @@ static inline bool race_native_resume_due(uint32_t eip, uint32_t esp)
 void race_native_start(FILE *report, uint32_t skip_entry);
 void race_native_reset_pages(void);
 void race_native_map(uint32_t start, uint32_t size, uint8_t *bytes);
+void race_native_map_read(uint32_t start, uint32_t size, uint8_t *bytes);  // 11.37: writes keep the slow path
 
 // The CPU arguments are the race tick's CPU; its layout is checked at start.
 // Runs a call at its entry (return address on the stack). RETURNED: the CPU is

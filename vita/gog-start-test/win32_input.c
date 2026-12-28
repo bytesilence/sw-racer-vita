@@ -1,9 +1,14 @@
 #include "win32_input.h"
 #if VITA_GOG_RACE_PLAY
+#include "race_drive.h"
+#include "race_tick.h"
 #include "text_entry.h"
 #endif
 
 #include <psp2/ctrl.h>
+#if VITA_GOG_RACE_PLAY
+#include <psp2/io/fcntl.h>
+#endif
 #include <psp2/kernel/processmgr.h>
 #if VITA_GOG_RACE_PLAY
 #include <psp2/kernel/threadmgr.h>
@@ -114,7 +119,11 @@ unsigned win32_input_method_args(unsigned interface, unsigned slot)
 
 bool win32_input_setup(uc_engine *uc)
 {
-    if (uc_mem_map(uc, INPUT_PAGE, 4096, UC_PROT_READ | UC_PROT_WRITE) != UC_ERR_OK
+    static uint8_t page[4096] __attribute__((aligned(4096)));
+#if VITA_GOG_RACE_PLAY && VITA_GOG_NATIVE
+    race_tick_method_page(INPUT_PAGE, page);  // 11.43: the translations read the object and its method table at every call
+#endif
+    if (uc_mem_map_ptr(uc, INPUT_PAGE, sizeof(page), UC_PROT_READ | UC_PROT_WRITE, page) != UC_ERR_OK
         || uc_mem_map(uc, WIN32_INPUT_THUNK_BASE, 4096, UC_PROT_READ | UC_PROT_EXEC) != UC_ERR_OK) {
         return false;
     }
@@ -257,9 +266,11 @@ static SceUID capture_mutex = -1;
 static KeyboardSample capture_latest, capture_queue[WIN32_INPUT_EVENTS];
 static unsigned capture_start, capture_count;
 static bool capture_ready, capture_overflow;
+static bool stick_live_only;  // marker menu-stick-live, see stick_push
 
 int win32_input_capture_start(void)
 {
+    stick_live_only = sceIoRemove("ux0:/data/SW_RACER/menu-stick-live.txt") >= 0;
     capture_mutex = sceKernelCreateMutex("RacerKeyboard", 0, 0, NULL);
     return capture_mutex < 0 ? capture_mutex : 0;
 }
@@ -310,6 +321,75 @@ uint32_t win32_input_menu_directions(uint32_t *held)
     return atomic_exchange_explicit(&menu_pressed, 0, memory_order_relaxed);
 }
 
+// 11.39 (Punkt 27): the 3D menus read the stick live once per picture, so a push that begins and ends between two pictures (40 to 50 ms
+// on Buy Parts and Upgrades) was lost. The sampler (every 8 ms) keeps the strongest deflection of a push until read_joystick has
+// delivered it once. What the game has read live is not delivered again after the release, so a push stays one step. A push from
+// before a longer gap (a new screen loads) is dropped. Only in the 3D menus (stick_push_allowed). Marker menu-stick-live: only the live
+// stick, as until 11.38. Under capture_mutex.
+enum { STICK_PUSH = 64, STICK_REST = 40, STICK_FULL = 104 };  // of 128; the game's thresholds are 0.5 (0x485840) and 0.8 (0x405bec)
+enum { STICK_KEEP_US = 300000 };
+static struct {
+    bool pushed, pending;     // the stick is away from its rest position; its deflection has not been delivered yet
+    uint8_t lx, ly;           // the strongest deflection of this push
+    int strength, delivered;  // of this push: the strongest sample, the strongest the game has read
+    uint64_t at_us;           // time of the strongest sample
+} stick_push;
+
+static int stick_strength(const SceCtrlData *pad)
+{
+    const int x = abs(pad->lx - 128), y = abs(pad->ly - 128);
+    return x > y ? x : y;
+}
+
+// Sampler thread, under capture_mutex.
+static void note_stick_push(const SceCtrlData *pad)
+{
+    const int strength = stick_strength(pad);
+    if (stick_push.pushed && strength < STICK_REST) stick_push.pushed = false;
+    if (!stick_push.pushed) {
+        if (strength < STICK_PUSH) return;
+        stick_push.pushed = true;
+        stick_push.strength = stick_push.delivered = 0;
+    }
+    if (strength <= stick_push.strength) return;
+    stick_push.strength = strength;
+    stick_push.lx = pad->lx;
+    stick_push.ly = pad->ly;
+    stick_push.at_us = sceKernelGetProcessTimeWide();
+    stick_push.pending = stick_push.delivered < STICK_FULL;
+}
+
+// Not in the race with its camera flight, countdown and the scene behind the finish, not in the 2D menu (arrow keys).
+static bool stick_push_allowed(const Win32Input *input)
+{
+    return !stick_live_only && !input->menu_gui && !input->race_active && !race_drive_before_start()
+        && !atomic_load_explicit(&cross_is_throttle, memory_order_relaxed);
+}
+
+// Each read of the joystick takes the kept push; where it is not allowed, it is gone.
+static void take_stick_push(Win32Input *input, SceCtrlData *pad, bool allowed)
+{
+    if (capture_mutex < 0 || sceKernelLockMutex(capture_mutex, 1, NULL) < 0) {
+        return;
+    }
+    int strength = stick_strength(pad);
+    if (allowed && stick_push.pending && stick_push.strength > strength
+        && sceKernelGetProcessTimeWide() - stick_push.at_us < STICK_KEEP_US) {
+        if (strength < STICK_REST) ++input->stick_pushes;
+        strength = stick_push.strength;
+        pad->lx = stick_push.lx;
+        pad->ly = stick_push.ly;
+    }
+    stick_push.pending = false;
+    if (strength > stick_push.delivered) stick_push.delivered = strength;
+    sceKernelUnlockMutex(capture_mutex, 1);
+}
+
+bool win32_input_keeps_stick(void)
+{
+    return !stick_live_only;
+}
+
 // 10.27: presses collected during a film belong to the film, not to the menu or race behind it.
 static unsigned take_keyboard_samples(KeyboardSample *samples, bool *overflow);
 
@@ -318,6 +398,10 @@ void win32_input_drop_presses(Win32Input *input)
     uint32_t held;
     take_keyboard_samples(NULL, NULL);
     win32_input_menu_directions(&held);
+    if (capture_mutex >= 0 && sceKernelLockMutex(capture_mutex, 1, NULL) >= 0) {
+        stick_push.pending = false;
+        sceKernelUnlockMutex(capture_mutex, 1);
+    }
     input->queue_start = input->queue_count = 0;
 }
 
@@ -330,6 +414,7 @@ void win32_input_capture(const SceCtrlData *raw)
     if (capture_mutex < 0 || sceKernelLockMutex(capture_mutex, 1, NULL) < 0) {
         return;
     }
+    note_stick_push(&pad);
     if (!capture_ready || sample.buttons != capture_latest.buttons || sample.stick_keys != capture_latest.stick_keys) {
         capture_latest = sample;
         capture_latest.timestamp = (uint32_t)(sceKernelGetProcessTimeWide() / 1000);
@@ -649,7 +734,11 @@ static uint32_t read_joystick(uc_engine *uc, Win32Input *input, const uint32_t *
 #if VITA_GOG_RACE_PLAY
     at_rest = input->menu_gui;
 #endif
-    if (read_pad(input, &pad) > 0 && !at_rest) {
+    const int sampled = read_pad(input, &pad);
+#if VITA_GOG_RACE_PLAY
+    if (sampled > 0) take_stick_push(input, &pad, sampled != PAD_SCRIPTED && stick_push_allowed(input));
+#endif
+    if (sampled > 0 && !at_rest) {
         state.axes[0] = stick_axis(pad.lx);
         state.axes[1] = stick_axis(pad.ly);
     }

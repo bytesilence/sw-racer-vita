@@ -89,6 +89,8 @@ enum {
 
 _Static_assert(SURFACE_MEMORY_END - SURFACE_MEMORY == WIN32_DRAW_SURFACE_SLABS * SURFACE_SLAB_BYTES,
     "DirectDraw surface memory range");
+_Static_assert((int)SURFACE_SLOTS == (int)WIN32_DRAW_SURFACE_COUNT && (int)SURFACE_SLABS == (int)WIN32_DRAW_SURFACE_SLABS
+    && (int)SURFACE_SLAB == (int)SURFACE_SLAB_BYTES, "surface_slots.h");
 
 static const uint32_t pixel_formats[PIXEL_FORMATS][8] = {
     [PIXEL_RGB565] = {32, DDPF_RGB, 0, 16, 0xf800, 0x07e0, 0x001f, 0},
@@ -446,6 +448,8 @@ bool win32_draw_setup(uc_engine *uc, Win32Draw *draw)
     if (draw->depth_ahead) fputs("depth_ahead=enabled\n", draw->log);
     modulate_vertex_alpha = sceIoRemove("ux0:/data/SW_RACER/modulate-vertex-alpha.txt") >= 0;
     if (modulate_vertex_alpha) fputs("modulate_vertex_alpha=on\n", draw->log);
+    draw->fill_at_once = sceIoRemove("ux0:/data/SW_RACER/backbuffer-fill-old.txt") >= 0;
+    if (draw->fill_at_once) fputs("backbuffer_fill=at_once\n", draw->log);
     draw->depth_linear = draw->depth_mode == DEPTH_SPARSE;
     const bool same_frame = sceIoRemove("ux0:/data/SW_RACER/depth-same-frame.txt") >= 0;
     if (gog_isolated_saves) {
@@ -473,10 +477,13 @@ bool win32_draw_setup(uc_engine *uc, Win32Draw *draw)
     }
     draw->depth_previous = draw->depth_linear && !draw->depth_linear_audit && !draw->sun_depth_trace && !same_frame;
     fprintf(draw->log, "depth_previous_frame=%s\n", draw->depth_previous ? "enabled" : "disabled");
+    draw->depth_new_wait = sceIoRemove("ux0:/data/SW_RACER/depth-new-points-wait.txt") >= 0;
+    if (draw->depth_new_wait) fputs("depth_new_points=wait\n", draw->log);
 #endif
     draw->surfaces = calloc(WIN32_DRAW_SURFACE_COUNT, sizeof(*draw->surfaces));
     draw->buffers = calloc(WIN32_DRAW_SURFACE_COUNT, sizeof(*draw->buffers));
-    if (draw->surfaces == NULL || draw->buffers == NULL
+    draw->slots = calloc(1, sizeof(*draw->slots));
+    if (draw->surfaces == NULL || draw->buffers == NULL || draw->slots == NULL
         || map_draw_page(uc) != UC_ERR_OK
         // Shared memory: CPU2 reads the surface objects too when it draws a whole picture (frame_image.c).
         || race_tick_map(uc, SURFACE_OBJECTS, 2 * SURFACE_OBJECT_BYTES + DRAW_PAGE_SIZE,
@@ -765,39 +772,18 @@ static unsigned allocate_surface(uc_engine *uc, Win32Draw *draw, uint32_t caps, 
     unsigned format)
 {
     uint32_t bytes = (width * height * pixel_bytes(format) + 15) & ~UINT32_C(15);
-    unsigned index = 0, buffer = 0;
-    while (index < WIN32_DRAW_SURFACE_COUNT && draw->surfaces[index].references != 0) {
-        ++index;
-    }
-    while (buffer < WIN32_DRAW_SURFACE_COUNT && draw->buffers[buffer].pixels != NULL) {
-        ++buffer;
-    }
-    if (bytes == 0 || bytes > SURFACE_SLAB_BYTES
-        || index == WIN32_DRAW_SURFACE_COUNT || buffer == WIN32_DRAW_SURFACE_COUNT) {
+    // 11.45: the lowest free numbers and the first gap as before, without the search from the start (surface_slots.h).
+    const unsigned index = slot_set_lowest(&draw->used_surfaces);
+    SurfacePlace place;
+    const SurfacePlaceResult found = surface_slots_find(draw->slots, bytes, &place);
+    if (index == WIN32_DRAW_SURFACE_COUNT || found == SURFACE_PLACE_NO_SLOT) {
         return surface_allocation_failed(draw, "size_or_slot", bytes, width, height, caps, 0, UC_ERR_OK);
     }
-    uint32_t address = 0;
-    unsigned *link = &draw->first_buffer;
-    unsigned slab;
-    for (slab = 0; slab < WIN32_DRAW_SURFACE_SLABS; ++slab) {
-        address = SURFACE_MEMORY + slab * SURFACE_SLAB_BYTES;
-        const uint32_t end = address + SURFACE_SLAB_BYTES;
-        while (*link != 0) {
-            Win32DrawBuffer *next = &draw->buffers[*link - 1];
-            if (next->address >= end || next->address - address >= bytes) {
-                break;
-            }
-            address = next->address + next->bytes;
-            link = &next->next;
-        }
-        if (bytes <= end - address) {
-            break;
-        }
+    if (found == SURFACE_PLACE_NO_GAP) {
+        return surface_allocation_failed(draw, "guest_space", bytes, width, height, caps, WIN32_DRAW_SURFACE_SLABS, UC_ERR_OK);
     }
-    if (slab == WIN32_DRAW_SURFACE_SLABS) {
-        return surface_allocation_failed(draw, "guest_space", bytes, width, height, caps, slab, UC_ERR_OK);
-    }
-    uint32_t base = SURFACE_MEMORY + slab * SURFACE_SLAB_BYTES;
+    const unsigned buffer = place.slot, slab = place.offset / SURFACE_SLAB_BYTES;
+    const uint32_t address = SURFACE_MEMORY + place.offset, base = SURFACE_MEMORY + slab * SURFACE_SLAB_BYTES;
     if (draw->surface_slabs[slab] == NULL) {
         bool probe = false;
 #if VITA_GOG_RACE_PLAY
@@ -822,13 +808,17 @@ static unsigned allocate_surface(uc_engine *uc, Win32Draw *draw, uint32_t caps, 
         }
         draw->surface_slabs[slab] = storage;
         draw->surface_slab_blocks[slab] = block;
+#if VITA_GOG_RACE_PLAY
+        race_tick_surface_memory(base, SURFACE_SLAB_BYTES, storage);
+#endif
         if (block >= 0) fprintf(draw->log, "surface_heap_fallback slab=%u request=%u caps=%08x probe=%u\n",
             slab, bytes, caps, (unsigned)probe);
     }
     void *pixels = (uint8_t *)draw->surface_slabs[slab] + (address - base);
     memset(pixels, 0, bytes);
-    draw->buffers[buffer] = (Win32DrawBuffer){.pixels = pixels, .address = address, .bytes = bytes, .next = *link};
-    *link = buffer + 1;
+    draw->buffers[buffer] = (Win32DrawBuffer){.pixels = pixels, .address = address, .bytes = bytes};
+    surface_slots_take(draw->slots, &place, bytes);
+    slot_set_change(&draw->used_surfaces, index, true);
     draw->surfaces[index] = (Win32DrawSurface){.references = 1, .caps = caps, .format = format, .dirty = true,
         .generation = ++draw->surface_generation,
         .attached = WIN32_DRAW_SURFACE_COUNT, .buffer = buffer, .width = width, .height = height};
@@ -858,13 +848,9 @@ static uint32_t release_surface(uc_engine *uc, Win32Draw *draw, unsigned index)
         if (surface->attached < WIN32_DRAW_SURFACE_COUNT) {
             release_surface(uc, draw, surface->attached);
         }
-        Win32DrawBuffer *buffer = &draw->buffers[surface->buffer];
-        unsigned *link = &draw->first_buffer;
-        while (*link != surface->buffer + 1) {
-            link = &draw->buffers[*link - 1].next;
-        }
-        *link = buffer->next;
-        *buffer = (Win32DrawBuffer){0};
+        draw->buffers[surface->buffer] = (Win32DrawBuffer){0};
+        surface_slots_give(draw->slots, surface->buffer);
+        slot_set_change(&draw->used_surfaces, index, false);
         vita_graphics_texture_close(surface->texture);
         *surface = (Win32DrawSurface){0};
         --draw->live_surfaces;
@@ -967,8 +953,9 @@ void win32_draw_close(Win32Draw *draw)
     if (draw->deferred_depth_frames)
         fprintf(draw->log, "depth_scene_span queued=%u hits=%u\n", draw->deferred_depth_queued, draw->deferred_depth_hits);
     if (draw->depth_previous)
-        fprintf(draw->log, "depth_previous_totals hits=%u missing=%u stale=%u\n", draw->depth_previous_hits,
-            draw->depth_previous_missing, draw->depth_previous_stale);
+        fprintf(draw->log, "depth_previous_totals hits=%u missing=%u stale=%u new_pictures=%u new_points=%u"
+            " kept_pictures=%u kept_points=%u\n", draw->depth_previous_hits, draw->depth_previous_missing, draw->depth_previous_stale,
+            draw->depth_new_pictures, draw->depth_new_points, draw->depth_kept_pictures, draw->depth_kept_points);
     for (unsigned i = 0; i < draw->depth_trace_count; ++i) {
         fprintf(draw->log, "depth_read render=%u source_frame=%u fbo=%u points=%u source=%u"
             " begin_us=%" PRIu64 " elapsed_us=%" PRIu64 " submit_wait_us=%" PRIu64 " fence_wait_us=%" PRIu64 "\n",
@@ -1004,6 +991,7 @@ void win32_draw_close(Win32Draw *draw)
     }
     free(draw->surfaces);
     free(draw->buffers);
+    free(draw->slots);
     free(draw->vertices);
     free(draw->indices);
 }
@@ -1128,7 +1116,27 @@ static bool read_surface_rect(uc_engine *uc, uint32_t address, const Win32DrawSu
         && (allow_empty || (rect->right > rect->left && rect->bottom > rect->top));
 }
 
-static uint32_t fill_surface(uc_engine *uc, Win32DrawSurface *surface, uint16_t *pixels, const uint32_t *args)
+static void fill_pixels(uint16_t *pixels, size_t count, uint16_t color)
+{
+    for (size_t i = 0; i < count; ++i) pixels[i] = color;
+}
+
+// 11.50: the game clears the back buffer at the start of every picture (stdDisplay_BackBufferFill, 640 x 480 pixels, 0.57 ms while CPU2
+// waits), but a picture of the 3D device is drawn and shown on the GPU: nobody reads those pixels. The fill of a whole visible surface
+// is only noted, and whoever asks for the pixels (a lock, a copy, the 2D present) gets them filled here. The depth buffer is not put
+// off, CPU2 reads it by address. Marker backbuffer-fill-old: as until 11.49.
+static void *buffer_pixels(Win32Draw *draw, unsigned index)
+{
+    Win32DrawBuffer *buffer = &draw->buffers[index];
+    if (buffer->fill_waits) {
+        buffer->fill_waits = false;
+        ++draw->fills_made_good;
+        fill_pixels(buffer->pixels, buffer->fill_count, buffer->fill_color);
+    }
+    return buffer->pixels;
+}
+
+static uint32_t fill_surface(uc_engine *uc, Win32Draw *draw, Win32DrawSurface *surface, const uint32_t *args)
 {
     uint32_t effects[BLT_EFFECT_BYTES / 4];
     DrawRect rect;
@@ -1139,12 +1147,19 @@ static uint32_t fill_surface(uc_engine *uc, Win32DrawSurface *surface, uint16_t 
         || effects[0] != sizeof(effects) || !read_surface_rect(uc, args[1], surface, &rect, false)) {
         return invalid_argument;
     }
-    uint16_t color = (uint16_t)effects[20];
-    for (int32_t y = rect.top; y < rect.bottom; ++y) {
-        uint16_t *row = pixels + y * surface->width;
-        for (int32_t x = rect.left; x < rect.right; ++x) {
-            row[x] = color;
-        }
+    const uint16_t color = (uint16_t)effects[20];
+    Win32DrawBuffer *buffer = &draw->buffers[surface->buffer];
+    const bool whole = !rect.left && !rect.top && rect.right == (int32_t)surface->width && rect.bottom == (int32_t)surface->height;
+    if (whole && !draw->fill_at_once && (surface->caps & (DDSCAPS_BACKBUFFER | DDSCAPS_PRIMARYSURFACE))
+        && !(surface->caps & (DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE))) {
+        buffer->fill_waits = true;  // a fill before it is covered whole
+        buffer->fill_color = color;
+        buffer->fill_count = surface->width * surface->height;
+        ++draw->fills_put_off;
+    } else {
+        uint16_t *const pixels = buffer_pixels(draw, surface->buffer);
+        for (int32_t y = rect.top; y < rect.bottom; ++y)
+            fill_pixels(pixels + y * surface->width + rect.left, rect.right - rect.left, color);
     }
     surface->dirty = true;
 #if VITA_GOG_RACE_PLAY
@@ -1213,6 +1228,8 @@ void win32_draw_deferred_flip_commit(Win32Draw *draw)
 
 void win32_draw_deferred_flip_report(const Win32Draw *draw)
 {
+    fprintf(draw->log, "backbuffer_fills put_off=%u made_good=%u at_once=%u\n", draw->fills_put_off, draw->fills_made_good,
+        draw->fill_at_once);
     if (!draw->deferred_flip.tried) return;
     fprintf(draw->log, "race_scene_parallel_graphics tried=%u admitted=%u state=%u surfaces=%u target=%u fresh=%u\n",
         draw->deferred_flip.tried, draw->deferred_flip.admitted, draw->deferred_flip.state,
@@ -1472,7 +1489,7 @@ static uint32_t flip_surface(uc_engine *uc, Win32Draw *draw, Win32DrawSurface *f
             fflush(draw->log);
         }
     } else if (!vita_graphics_present(draw->graphics, draw->log,
-        draw->buffers[back->buffer].pixels, MODE_WIDTH, MODE_HEIGHT)) {
+        buffer_pixels(draw, back->buffer), MODE_WIDTH, MODE_HEIGHT)) {
         return invalid_argument;
     }
     unsigned old_front = front->buffer;
@@ -1540,7 +1557,7 @@ static bool present_primary(Win32Draw *draw, const Win32DrawSurface *surface)
     if (draw->primary_frames != 0 && now - draw->last_primary_present_us < 100000) {
         return true;
     }
-    if (!vita_graphics_present(draw->graphics, draw->log, draw->buffers[surface->buffer].pixels,
+    if (!vita_graphics_present(draw->graphics, draw->log, buffer_pixels(draw, surface->buffer),
         surface->width, surface->height)) {
         return false;
     }
@@ -1569,8 +1586,8 @@ static uint32_t copy_surface(uc_engine *uc, Win32Draw *draw, Win32DrawSurface *d
     if (dst_width == 0 || dst_height == 0) {
         return ok;
     }
-    const uint16_t *src = (uint16_t *)draw->buffers[source->buffer].pixels + from.top * src_stride + from.left;
-    uint16_t *dst = (uint16_t *)draw->buffers[destination->buffer].pixels + to.top * destination->width + to.left;
+    const uint16_t *src = (uint16_t *)buffer_pixels(draw, source->buffer) + from.top * src_stride + from.left;
+    uint16_t *dst = (uint16_t *)buffer_pixels(draw, destination->buffer) + to.top * destination->width + to.left;
     uint16_t *snapshot = NULL;
     if (source->buffer == destination->buffer) {
         snapshot = malloc(src_width * src_height * sizeof(*snapshot));
@@ -1613,7 +1630,7 @@ static uint32_t copy_loading_bar(uc_engine *uc, Win32Draw *draw, Win32DrawSurfac
     const uint32_t *args)
 {
     if (return_to == LOADING_BAR_FIRST && (surface->caps & DDSCAPS_PRIMARYSURFACE) && !surface->locked)
-        memset(draw->buffers[surface->buffer].pixels, 0, (size_t)surface->width * surface->height * pixel_bytes(surface->format));
+        memset(buffer_pixels(draw, surface->buffer), 0, (size_t)surface->width * surface->height * pixel_bytes(surface->format));
     draw->loading_bar_open = true;
     const uint32_t result = copy_surface(uc, draw, surface, args);
     draw->loading_bar_open = false;
@@ -1644,12 +1661,14 @@ static bool material_surface_query(uint32_t return_to)
 {
     // These GOG material editors use the interface only for Lock and Unlock.
     // The local pointer never escapes and the source texture stays owned.
+    // 11.37: no leading zeros. generate_native_functions.py takes 0x00… for addresses of the dispatcher and left the rest of these
+    // functions (the pixel loops) to Unicorn.
     switch (return_to) {
-    case 0x00431d47: // Invert R4G4B4A4 alpha.
-    case 0x00431e47: // Invert R4G4B4A4 color.
-    case 0x00431f45: // Remove R5G5B5A1 alpha.
-    case 0x00432025: // Remove R4G4B4A4 alpha.
-    case 0x00432105: // Saturate R4G4B4A4.
+    case 0x431d47: // Invert R4G4B4A4 alpha.
+    case 0x431e47: // Invert R4G4B4A4 color.
+    case 0x431f45: // Remove R5G5B5A1 alpha.
+    case 0x432025: // Remove R4G4B4A4 alpha.
+    case 0x432105: // Saturate R4G4B4A4.
         return true;
     default:
         return false;
@@ -1709,6 +1728,9 @@ static unsigned add_depth_points(uc_engine *uc, VitaDepthPoint *points, uint8_t 
 
 // Point identities: sun cells 0-127, pods 128-147, streaks 148-187, sprites 188-219.
 enum { DEPTH_ID_POD = 128, DEPTH_ID_STREAK = 148, DEPTH_ID_SPRITE = 188, DEPTH_ID_COUNT = 220 };
+// The first three keep their number for a whole race: the pod its place in the object pool (not its rank), the streak its place in the
+// list of the course model. Sprites are numbered anew in each picture, so their last value is not kept.
+_Static_assert(DEPTH_ID_SPRITE == (int)WIN32_DRAW_DEPTH_KEPT, "every point with a fixed number has a last value");
 
 static unsigned depth_points(uc_engine *uc, VitaDepthPoint *points, int32_t sun_x[2], int32_t sun_y[2],
     unsigned sun_end[2], unsigned *pod_end, uint8_t *ids)
@@ -1905,8 +1927,18 @@ static void sample_world_depth(uc_engine *uc, Win32Draw *draw, const Win32DrawSu
     int32_t sun_x[2], sun_y[2];
     unsigned sun_end[2], pod_end;
     const unsigned count = depth_points(uc, points, sun_x, sun_y, sun_end, &pod_end, ids);
-    if (!count) return;
-    bool sampled = false, packed = false;
+    if (!count) {
+        draw->depth_unanswered = 0;
+        return;
+    }
+    // A load hands out the numbers anew.
+    if (draw->depth_last.load != race_drive_load_count() || draw->depth_last.target != target) {
+        memset(&draw->depth_last, 0, sizeof(draw->depth_last));
+        draw->depth_last.load = race_drive_load_count();
+        draw->depth_last.target = target;
+    }
+    bool sampled = false, packed = false, fresh[VITA_DEPTH_SAMPLES];
+    memset(fresh, true, sizeof(fresh));
     unsigned source = 0;
     const uint64_t previous_submit = draw->depth_linear_submit_wait_us;
     const uint64_t previous_fence = draw->depth_linear_fence_wait_us;
@@ -1919,8 +1951,14 @@ static void sample_world_depth(uc_engine *uc, Win32Draw *draw, const Win32DrawSu
         if (draw->depth_previous) {
             // Use the finished query of the previous frame instead of waiting for
             // this scene. Each point takes the value of the same sun cell, pod,
-            // streak or sprite one frame earlier; without a complete match the
-            // current frame is read as before.
+            // streak or sprite one frame earlier.
+            // 11.53: a point that has just come onto the screen has no value yet.
+            // It counts as hidden until a query has it, as in the original for its
+            // first picture. That takes one picture, or two when CPU2 builds the
+            // picture (the flip then asks for the points of the picture before).
+            // Waiting for this scene took about 9 ms in each of these pictures.
+            // A point that had a value in one of the last two pictures keeps it, so
+            // that nothing visible goes off when a whole query is missing.
             if (frame->eligible && frame->packed && frame->frame == draw->depth_frame && frame->source == target)
                 (void)render_thread_depth_publish(frame);
             const unsigned number = draw->depth_frame - 1, older = number % 2;
@@ -1928,23 +1966,38 @@ static void sample_world_depth(uc_engine *uc, Win32Draw *draw, const Win32DrawSu
             const VitaDepthFrame *before_deferred = draw->deferred_depth_frames ? &draw->deferred_depth_frames[older] : NULL;
             if (before_deferred && before_deferred->frame == number && before_deferred->eligible
                 && before_deferred->source == target) before = before_deferred;
-            if (before->eligible && before->packed && before->frame == number && before->source == target) {
-                uint8_t where[DEPTH_ID_COUNT];
-                memset(where, 0xff, sizeof(where));
-                for (unsigned i = 0; i < before->count; ++i)
-                    if (before->ids[i] < DEPTH_ID_COUNT) where[before->ids[i]] = (uint8_t)i;
-                bool complete = true;
-                for (unsigned i = 0; i < count && complete; ++i)
-                    complete = ids[i] < DEPTH_ID_COUNT && where[ids[i]] != 0xff;
-                uint16_t earlier[VITA_DEPTH_SAMPLES];
-                if (complete && vita_graphics_depth_collect(before, earlier, &draw->depth_linear_submit_wait_us,
-                        &draw->depth_linear_fence_wait_us)) {
-                    for (unsigned i = 0; i < count; ++i) values[i] = earlier[where[ids[i]]];
-                    sampled = packed = true;
-                    source = 3;
-                    ++draw->depth_previous_hits;
-                } else ++draw->depth_previous_missing;
-            } else ++draw->depth_previous_stale;
+            const bool known = before->eligible && before->packed && before->frame == number && before->source == target;
+            uint8_t where[DEPTH_ID_COUNT];
+            memset(where, 0xff, sizeof(where));
+            for (unsigned i = 0; known && i < before->count; ++i)
+                if (before->ids[i] < DEPTH_ID_COUNT) where[before->ids[i]] = (uint8_t)i;
+            unsigned found = 0;
+            for (unsigned i = 0; i < count; ++i) found += ids[i] < DEPTH_ID_COUNT && where[ids[i]] != 0xff;
+            // If no query fits for longer than that, the current frame is read as before.
+            draw->depth_unanswered = known ? 0 : draw->depth_unanswered + 1;
+            const bool hide = !draw->depth_new_wait && draw->depth_unanswered <= 2;
+            uint16_t earlier[VITA_DEPTH_SAMPLES];
+            if ((found == count || hide) && (!found || vita_graphics_depth_collect(before, earlier, &draw->depth_linear_submit_wait_us,
+                    &draw->depth_linear_fence_wait_us))) {
+                unsigned kept = 0;
+                for (unsigned i = 0; i < count; ++i) {
+                    const unsigned id = ids[i];
+                    const uint8_t at = id < DEPTH_ID_COUNT ? where[id] : 0xff;
+                    fresh[i] = at != 0xff;
+                    const bool keep = !fresh[i] && id < WIN32_DRAW_DEPTH_KEPT && draw->depth_last.frame[id]
+                        && draw->depth_frame - draw->depth_last.frame[id] <= 2;
+                    kept += keep;
+                    values[i] = fresh[i] ? earlier[at] : keep ? draw->depth_last.value[id] : 0;
+                }
+                sampled = packed = true;
+                source = 3;
+                draw->depth_previous_hits += found == count;
+                draw->depth_kept_pictures += kept != 0;
+                draw->depth_kept_points += kept;
+                draw->depth_new_pictures += found + kept < count;
+                draw->depth_new_points += count - found - kept;
+            } else if (known) ++draw->depth_previous_missing;
+            else ++draw->depth_previous_stale;
         }
         if (!sampled && frame->eligible && frame->packed && frame->frame == draw->depth_frame && frame->source == target
             && frame->count == count && !memcmp(frame->points, points, count * sizeof(*points))) {
@@ -2016,6 +2069,11 @@ static void sample_world_depth(uc_engine *uc, Win32Draw *draw, const Win32DrawSu
                 draw->depth_frame, count, elapsed);
         }
         return;
+    }
+    for (unsigned i = 0; draw->depth_previous && i < count; ++i) {
+        if (!fresh[i] || ids[i] >= WIN32_DRAW_DEPTH_KEPT) continue;
+        draw->depth_last.frame[ids[i]] = draw->depth_frame;
+        draw->depth_last.value[ids[i]] = values[i];
     }
     uint16_t *pixels = draw->buffers[surface->buffer].pixels;
     if (draw->depth_mode == DEPTH_AUDIT) {
@@ -2108,9 +2166,10 @@ static uint32_t call_surface(uc_engine *uc, Win32Draw *draw, unsigned slot, uint
         if (args[2] != 0 && return_to >= LOADING_BAR_FIRST && return_to <= LOADING_BAR_LAST)
             return copy_loading_bar(uc, draw, surface, return_to, args);
         if (args[2] != 0) return copy_surface(uc, draw, surface, args);
-        const uint32_t result = fill_surface(uc, surface, draw->buffers[surface->buffer].pixels, args);
+        const uint32_t result = fill_surface(uc, draw, surface, args);
 #if VITA_GOG_RACE_PLAY
         if (result == ok) invalidate_texture_origin(draw, surface);
+        race_tick_handoff_mark(HANDOFF_FILL);
 #endif
         return result;
     }
@@ -2146,8 +2205,10 @@ static uint32_t call_surface(uc_engine *uc, Win32Draw *draw, unsigned slot, uint
             || !write_surface_desc(uc, draw, surface, args[2], true)) {
             return invalid_argument;
         }
+        buffer_pixels(draw, surface->buffer);  // the game reads and writes them through the address in the description
 #if VITA_GOG_RACE_PLAY
         sample_world_depth(uc, draw, surface, index);
+        race_tick_handoff_mark(HANDOFF_LOCK);
 #endif
         surface->locked = true;
         return ok;

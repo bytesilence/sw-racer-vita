@@ -33,6 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import generate_race_tick as tick  # noqa: E402
+import x87_helpers  # noqa: E402
 
 # Tick candidates from the 08.15 tick-sampled profile (Ando and Boonta, frames 65-128).
 TICK_ROOTS = {
@@ -75,6 +76,13 @@ TICK_ROOTS = {
 # Every accepted function in them becomes a native entry.
 EXPLORE_ROOTS = {
     0x00445980: "swrMain_RunFrame (tick region)",
+    # 11.40: reached only through the element table; about 9 bridges of 0.22 ms in every picture of the main menu (mouse and key messages).
+    0x00415CA0: "swrUI_ButtonProc (menu callback)",
+    # 11.40: what the main loop does between the regions (frame gap): debug keys, camera, clipping frustum.
+    0x004104F0: "swrMain_ProcessDebugKeys (frame gap)",
+    0x0048FD10: "rdCamera_UpdateProject (frame gap)",
+    0x00490060: "rdCamera_Update (frame gap)",
+    0x0048DB60: "rdCache_AdvanceFrame (frame gap)",
     0x0044DB70: "rdModel_BuildAndDrawScene (scene region)",
     0x00483CB0: "swrPlayerHUD_RenderAllViewports (HUD region)",
     # 09.41: the frame prelude before the tick (race_tick.c MENU_PRELUDE region, now also in the race).
@@ -88,6 +96,23 @@ EXPLORE_ROOTS = {
     0x0047ECE0: "swrSpline_ValidateSampleTrackMesh (callback of swrSpline_ForEachSample)",
     0x0048D7E0: "daAlloc (host services)",
     0x0048D9A0: "daFree (host services)",
+    # 11.37 (main list step 3): file calls of the loaders, called through the host service table, and the page and element callbacks
+    # of the menus (one Unicorn bridge per call, 0.2-5.6 ms each).
+    0x0048C5F0: "stdFileOpen (host services)",
+    0x0048C610: "stdFileClose (host services)",
+    0x0048C620: "stdFileRead (host services)",
+    # 11.44: once per TGA picture (load island) and at some sounds (gap between the regions); fseek itself is translated.
+    0x0048C6C0: "stdFseek (host services)",
+    0x0048BEA0: "stdHashtbl_CalculateHash (callback of the hash tables)",
+    0x00401000: "swrUI_Menu_Main (page callback)",
+    0x004191F0: "swrUI_Menu_MpSelectVehicle (page callback)",
+    0x00419390: "swrUI_Menu_MpSelectPlanet (page callback)",
+    0x004194C0: "swrUI_Menu_MpPage83 (page callback)",
+    0x00419570: "swrUI_Menu_MpPage84 (page callback)",
+    0x00419620: "swrUI_Menu_MpPage88 (page callback)",
+    0x00419700: "swrUI_Menu_MpPage85 (page callback)",
+    0x00415B80: "swrUI_LabelProc (element callback)",
+    0x00416130: "swrUI_ListProc (element callback)",
 }
 
 # Object event handlers (08.56). The game calls them only through the static
@@ -104,21 +129,10 @@ EVENT_HANDLER_SLOTS = (0x14, 0x18, 0x1C, 0x20, 0x24)
 # whole function natively replaces that handling; the shadow check compares the
 # result with the old path. Each entry was checked in the named source.
 REVIEWED_SPECIAL = {
-    0x00444BF0: "run_collision_branch entry, same semantics (race_tick.c)",
-    0x00444910: "run_collision_branch callee, same semantics (race_tick.c)",
-    0x00444C1B: "collision branch return (race_tick.c)",
-    0x00444C92: "collision branch return (race_tick.c)",
-    0x00444C9D: "run_collision_children (race_tick.c)",
-    0x00444CD4: "run_collision_children (race_tick.c)",
-    0x00444CEC: "run_collision_children (race_tick.c)",
-    0x0044495A: "collision box, marker tick-collision-box only",
-    0x00444AB3: "collision box, marker tick-collision-box only",
-    0x00444BDA: "collision box, marker tick-collision-box only",
+    0x00444BF0: "INITIAL_GUEST_RAY, diagnostic counter in the emulator (race_drive.c, marker race-initial-checks)",
     0x004439F0: "COLLISION_TICK_ENTRY, native collision with the same result (collision_live.c)",
     0x0042F8C0: "VECTOR_LENGTH trial, marker only",
     0x0042F400: "menu quad range bound, not a dispatch address (menu_quad.c)",
-    0x00431150: "Unicorn hook of race_rotation_live.c, not used by race_tick.c",
-    0x0043138B: "Unicorn hook of race_rotation_live.c, not used by race_tick.c",
     0x00442720: "FACE_INDEXED, compared with the callback slot by collision_live.c",
     0x00442C30: "FACE_SEQUENTIAL, compared with the callback slot by collision_live.c",
     0x00443AB8: "Unicorn reference hook of collision_live.c (not the lifted path)",
@@ -127,10 +141,7 @@ REVIEWED_SPECIAL = {
     0x00443BBE: "Unicorn reference hook of collision_live.c (not the lifted path)",
     0x00443BEA: "Unicorn reference hook of collision_live.c (not the lifted path)",
     0x00443C15: "Unicorn reference hook of collision_live.c (not the lifted path)",
-    0x00444975: "call word checked by run_collision_box (race_tick.c)",
     0x00444BA7: "CALL_MODEL_RAY of collision_live.c, same semantics",
-    0x00444CAF: "return checked by run_collision_branch (race_tick.c)",
-    0x00444CC7: "return checked by run_collision_branch (race_tick.c)",
     0x0044ACB0: "tick_cost profiling site (race_tick.c)",
     0x0046AF20: "tick_cost profiling site (race_tick.c)",
     0x00471760: "tick_cost profiling site (race_tick.c)",
@@ -161,7 +172,7 @@ WORKER_PLAIN = {
     0x0048F1D8, 0x0048F1F7, 0x0048F20B, 0x0048F27A, 0x0048F2BC, 0x0048F2F0, 0x0048F2FD, 0x0048F6D8,
     0x0042DDDF, 0x0042ED5E,  # 2D quads and glyphs of menu_quad.c, captured HUD text
     # Function entries: mesh group timing, flat normals of a captured scene, light and matrix ranges of mesh_transform.c, HUD
-    0x0044CA00, 0x00433680, 0x00490550, 0x00492B70, 0x00493190, 0x00493200, 0x00493270, 0x00492680, 0x0048F180,
+    0x0044CA00, 0x00433680, 0x00492B70, 0x00493190, 0x00493200, 0x00493270, 0x00492680, 0x0048F180,
     0x00428030, 0x0042D990, 0x004329C0, 0x004285D0, 0x00445690,
     # 10.70, rdCache_SendFaceListToHardware: end of the packer (run_list_kernel continues there), return of std3D_DrawRenderList
     # (gog_start.c boonta_count_world_draw only reads it on the stack); rdCache_AddToTextureCache: return of the texture touch
@@ -182,12 +193,27 @@ WORKER_SITES = {
 # race-scene-native-world-mesh, native_world_mesh_step); before, rdModel_AddMeshGroupToScene finished on the old path after them.
 # 10.67: swrText_DrawString (native helper of the HUD text markers, native_hud_text_step); RenderString finished on the old path.
 # 10.70: std3D_UpdateFrameCount (texture touch of rdCache_AddToTextureCache, queue_scene_texture_touch).
-WORKER_ENTRIES = {0x0044D7C0, 0x0044C510, 0x0048F210, 0x00432580, 0x00432B80, 0x0042E150, 0x0048ACE0}
+# 11.46: rdLight_CalcVertexIntensities (0x00490550) and again 0x00432B80: C with the same result (vertex_light.c).
+WORKER_ENTRIES = {0x0044D7C0, 0x0044C510, 0x0048F210, 0x00432580, 0x00432B80, 0x00490550, 0x0042E150, 0x0048ACE0}
 # 10.70: CPU2 only. At these addresses race_worker_site runs the C of the dispatcher in place of the code up to one of the named
 # addresses; that code is not translated, without the C the old path runs the rest of the function. rdCache_SendFaceListToHardware:
 # the face list packer (run_list_kernel, or the original packer in lifted blocks against owned arrays); before, the whole function
 # ran in lifted blocks on CPU2 (Scrapper's Run 10.65: ≈ 1.1 ms per picture, Boonta Training ≈ 0.6 ms).
 WORKER_STOPS = {0x0048E027: (0x0048E461,)}
+# 11.42: files the translations are compiled in, for the game thread and for CPU2, see write_parts.
+PARTS, WORKER_PARTS, COPY_INSTRUCTIONS = 6, 2, 12
+# 11.51: CPU2 only, compiled into every caller instead of called: functions of at most this many instructions that call nothing and
+# never hand over, and the settings of a scene node (apply, undo). rdModel_AddNodeToScene, the most expensive translation of CPU2
+# (1.5 ms per picture on Spice Mine Run, 11.48), calls eight of them per node with one child; each call stores the registers in g and
+# loads them again on both sides.
+WORKER_INLINE_INSTRUCTIONS = 16
+WORKER_INLINE = {0x0044C440, 0x0044C4C0}
+GAME_CHANGES = (
+    # Opponents on the minimap red instead of yellow: green 255 -> 0 for dot type 2 (0x0044ff30).
+    (0x0044FF30, "push32(c, 0xFFu); /* 0045004f push 0xff */", "push32(c, 0x0u); /* 0045004f push 0 (port: red opponents) */"),
+)
+# 11.40: what CPU2 starts from: HUD (all viewports), scene, face lists. Their call trees and WORKER_ENTRIES make up its variant.
+WORKER_ROOTS = {0x00483CB0, 0x0044DB70, 0x0048DCE0, 0x0048DD80, 0x0048DF30}
 YIELDING = ("NX_LEAVE(", "NX_OLD_CALL(", "NX_ICALL(", "NX_SITE_PLAIN(", "NX_SITE_HOOK(", "NX_SITE_CALL(", "NX_DIRECT_CALL(",
             "NX_SITE_ICALL(")
 
@@ -204,9 +230,67 @@ BRIDGED = {
     0x0044ED80: "swrSpline_EvaluateToMatrix: spline_matrix_live.c spline_matrix_recompiled",
 }
 
+# 11.38: written by hand, the translator has no backward string scan (std; repne scasb). Same registers and stack writes as the original.
+# strrchr: called for every model and sprite the loader opens; it was the most frequent hand-over of the loader (841 per workshop visit).
+# stdMath_fround (11.40): floor on a float through two fldcw (rounding down at 0xec8c82, back to the game's word at 0xec8c80). It runs in
+# every picture through stdMath_FastTan (camera) and in stdMath_SinCosFast. The rounding comes from the word in memory, as there.
+# Per function: the instruction the translator stops at, and the body.
+HAND_C = {
+    0x0048C8F0: ("fldcw", """    push32(c, c->ebp);
+    push32(c, c->ecx);
+    const double value = rdf32(c->esp + 12u);
+    const unsigned rounding = rd16(0xEC8C82u) >> 10 & 3u;
+    wrf32(c->esp, rounding == 1 ? floor(value) : rounding == 2 ? ceil(value) : rounding == 3 ? trunc(value) : nearbyint(value));
+    fpush(c, rdf32(c->esp));
+    c->esp += 4;
+    c->ebp = pop32(c);
+    c->esp += 4; goto nx_exit;"""),
+    0x004A0F80: ("std", """    push32(c, c->ebp);
+    push32(c, c->edi);
+    const uint32_t text = rd32(c->esp + 12u);
+    const uint8_t wanted = rd8(c->esp + 16u);
+    uint32_t left = 0;
+    while (rd8(text + left)) { NX_LOOP(0x004A0F80u); ++left; }
+    ++left; /* characters with the terminating zero; the search runs backwards from it */
+    while (left && rd8(text + left - 1u) != wanted) { NX_LOOP(0x004A0F80u); --left; }
+    c->eax = left ? text + left - 1u : 0u;
+    c->ecx = left ? left - 1u : 0u;
+    c->edi = pop32(c);
+    c->ebp = pop32(c);
+    c->esp += 4; goto nx_exit;"""),
+}
+
+# 11.37: called by the menu callbacks only on a page change, a dialog or in the network menus. They stay on the old path (NX_OLD_CALL):
+# with everything below them they would add 2.5 % to the translated code, and the build is close to the memory limit of Docker.
+RARE = {
+    0x0040C4E0: "swrConfig_RefreshPlayerListMenu_Maybe",
+    0x004049E0: "sithMessage_CloseGame",
+    0x00404760: "sithMulti_InitializeConnection",
+    0x00404A20: "sithMulti_CreatePlayerFromConfig",
+    0x004145B0: "swrUI_ShowConfirmDialog",
+    0x004146C0: "swrUI_NewDialog",
+    0x0041C570: "sithMulti_CloseGame",
+    0x0041C5C0: "swrMultiplayer_CreateSession",
+    0x00420830: "swrMultiplayer_Initialize",
+    0x004208C0: "swrMultiplayer_Shutdown",
+    0x00484140: "stdFileUtil_NewFind",
+    0x004841E0: "stdFileUtil_DisposeFind",
+    0x00484220: "stdFileUtil_FindNext",
+}
+
 CALL_SLOTS = {
     0x00E985AC: (0x00443560, 0x00442720),  # indexed collision face callback
     0x00E98E20: (0x004437C0, 0x00442C30),  # sequential collision face callback
+}
+
+# 11.45: rep movs and rep stos page by page (native_runtime.h nx_rep_copy, nx_rep_fill). Until 11.44 every element looked up its page.
+# The block pages keep the loops: their recorded branch profile depends on them.
+REP_TEXT = {
+    f"while (c->ecx) {{ wr{8 * size}(c->edi, rd{8 * size}(c->esi)); c->esi += {size}; c->edi += {size}; c->ecx--; }}": f"NX_REP_MOVS({size});"
+    for size in (1, 2, 4)
+} | {
+    f"while (c->ecx) {{ wr{8 * size}(c->edi, {value}); c->edi += {size}; c->ecx--; }}": f"NX_REP_STOS({size});"
+    for size, value in ((1, "R8L(c->eax)"), (2, "R16(c->eax)"), (4, "c->eax"))
 }
 
 CODE_LOW, CODE_HIGH = 0x00401000, 0x004AB800
@@ -278,6 +362,12 @@ def special_addresses(sources):
             if CODE_LOW <= address < CODE_HIGH:
                 found[address].add(source.name)
     return found
+
+
+# 11.40: jump tables whose bound the search below does not see: an index from the stack (stdMath_SinCosFast, stdMath_FastTan), from a byte table without
+# its compare in the same straight run (swrSound_ResolveSfxId), or compared with a register (swrObjHang_SetupScreenScene, ebx = 4).
+# Until 11.39 each of them handed over to the old path. Address of the jump: number of entries.
+KNOWN_JUMP_TABLES = {0x0048C9FD: 4, 0x0048CE03: 4, 0x00427272: 3, 0x004596E3: 5}
 
 
 class Program:
@@ -357,6 +447,14 @@ class Program:
         if operand.type != cx.X86_OP_MEM or operand.mem.scale != 4 or operand.mem.base != 0 \
                 or operand.mem.segment != 0 or not operand.mem.index:
             return None
+        if ins.address in KNOWN_JUMP_TABLES:
+            offset = (operand.mem.disp & 0xFFFFFFFF) - self.low
+            count = KNOWN_JUMP_TABLES[ins.address]
+            words = struct.unpack_from(f"<{count + 1}I", self.code, offset)
+            near = [abs(word - ins.address) < 0x2000 for word in words]
+            if not all(near[:count]) or near[count]:
+                raise ValueError(f"jump table at {ins.address:08x} is not {count} entries long")
+            return list(words[:count])
         index = ins.reg_name(operand.mem.index)
         family = self.REGISTER_FAMILY.get(index)
         if family is None:
@@ -523,6 +621,10 @@ class Program:
                     function.sites.add(address)
             if tick.FACE_LIST_PACK <= address < tick.FACE_LIST_SUBMIT:
                 function.problems.append(f"face list packer at {address:08x}")
+        if entry in HAND_C:
+            if [problem.split()[0] for problem in function.problems] != [HAND_C[entry][0]] or function.calls or function.tails or function.sites:
+                raise ValueError(f"function written by hand {entry:08x} looks different: {function.problems}")
+            function.problems.clear()
         return function
 
     def flag_effects(self, ins):
@@ -623,6 +725,9 @@ def closure(program, roots):
             continue
         function = program.discover(entry)
         functions[entry] = function
+        if entry in RARE:
+            function.problems.append("rare: stays on the old path")
+            continue
         # tick.BRIDGES (time, input bits, engine and music sounds) ran in the emulator until 09.83, at 0.2 ms and more for each
         # entry; the Win32 and sound calls inside them go to the host directly (gog_start.c direct_host_call, race_tick_draw).
         # 10.70: the race flow build lifts the face list (generate_race_tick.py --flow removes it from the bridges); its packer is a
@@ -681,6 +786,10 @@ def worker_call(target, accepted, functions):
 
 
 def translate_function(program, function, accepted, functions):
+    if function.entry in HAND_C:
+        return "\n".join([f"/* {program.names.get(function.entry, '')} (written by hand) */", f"NX_FUNC({function.entry:08X})", "{",
+                          "    NX_ENTER();", f"    NX_WHERE(0x{function.entry:08X}u);", HAND_C[function.entry][1], "nx_exit:",
+                          "    NX_EXIT();", "}", ""])
     lifter = program.lifter
     lifter.jumptables = dict(function.jumptables)
     insns = function.insns
@@ -757,6 +866,10 @@ def translate_function(program, function, accepted, functions):
         else:
             lines = lifter.translate(ins, labels)
             source = " ".join(lines)
+            if ins.mnemonic.startswith("rep") and op.startswith(("movs", "stos")):
+                if source not in REP_TEXT:
+                    raise ValueError(f"unexpected rep text at {address:08x}: {source}")
+                source = REP_TEXT[source]
             if address in function.indirect_calls:
                 source = source.replace("_ct", "nx_call")
                 old = "dispatch(c, nx_call); }"
@@ -844,7 +957,17 @@ def translate_function(program, function, accepted, functions):
 
 def native_cpu_header(checkout):
     """The CPU model of the race tick, with memory and the x87 stack replaced."""
-    cpu = (checkout / "runtime/recomp32_cpu/cpu.h").read_text()
+    cpu = x87_helpers.correct((checkout / "runtime/recomp32_cpu/cpu.h").read_text())
+    # 11.40: sar on 8 and 16 bits with a count above the width fills with the sign; `m << (sz * 8 - cnt)` shifted by a negative number
+    # and gave 0 on ARM (difftest, 0x436196). The block translation keeps the old helper: its recorded branch profile depends on it.
+    old = "uint32_t ext = (v & s) ? (m << (sz * 8 - cnt)) & m : 0;"
+    if cpu.count(old) != 1:
+        raise ValueError("Unexpected pcrecomp CPU header: op_sar")
+    cpu = cpu.replace(old, "uint32_t ext = !(v & s) ? 0 : cnt >= (uint32_t)(sz * 8) ? m : (m << (sz * 8 - cnt)) & m;")
+    old = "c->cf = (v >> (cnt - 1)) & 1; uint32_t r = ((v >> cnt) | ext) & m;"
+    if cpu.count(old) != 1:
+        raise ValueError("Unexpected pcrecomp CPU header: op_sar")
+    cpu = cpu.replace(old, "c->cf = cnt > (uint32_t)(sz * 8) ? ext & 1 : (v >> (cnt - 1)) & 1; uint32_t r = ((v >> cnt) | ext) & m;")
     # Same struct and parity storage as race_tick_cpu_inherited.h in --flow mode.
     cpu = cpu.replace("    int      fpu_top;", "    int      fpu_top;\n    uint8_t fpu_valid;")
     cpu = tick.defer_parity_storage(cpu)
@@ -866,7 +989,10 @@ def native_cpu_header(checkout):
     # 11.35 (main list step 4): GCC kept 57-61 % of the weighted guest accesses in native_functions.c as calls to an out-of-line
     # rd32/wr32/rdf32 (flacher-speicher-schaetzung.md). NX_HELPER_INLINE (native_runtime.h) forces them inline;
     # NATIVE_HELPERS_ALWAYS_INLINE=0 builds the old code.
+    # 11.51: the flags of add, sub and the like as well. In 23 long functions GCC called them (332 places), and with a pointer to c in
+    # its hands it kept the registers in memory around each call; inline, most of the flags are never computed.
     helpers = ("rd8", "rd16", "rd32", "wr8", "wr16", "wr32", "rd64", "wr64", "push32", "pop32",
+               "flags_add", "flags_sub", "flags_logicz", "flags_incs", "flags_decs",
                "rdf32", "rdf64", "rdi16", "rdi32", "rdi64", "wrf32", "wrf64", "wri16", "wri32", "wri64")
     forced = 0
     for name in helpers:
@@ -876,6 +1002,52 @@ def native_cpu_header(checkout):
     if forced != len(helpers):
         raise ValueError(f"Unexpected pcrecomp CPU header: {forced} of {len(helpers)} access helpers")
     return cpu
+
+
+def write_parts(out, variant, entries, count, texts, functions, table):
+    """The translations of one variant in `count` files and its table in one more.
+
+    11.42: one file of 160,000 instructions kept one core of the build busy for 20 minutes and took 3.4 GiB. Each part holds the
+    functions of an address range, and its own copy of the very short functions it calls: only those did GCC inline in the single file.
+    11.51: on CPU2 the smallest ones (WORKER_INLINE_INSTRUCTIONS) and WORKER_INLINE are always inline, also in the part that holds them.
+    """
+    def inlined(target):
+        function = functions[target]
+        return variant and (target in WORKER_INLINE or len(function.insns) <= WORKER_INLINE_INSTRUCTIONS
+                            and not function.calls and not function.tails and not any(mark in texts[target] for mark in YIELDING))
+
+    def called(entry):
+        return {target for target in functions[entry].calls | functions[entry].tails
+                if target in texts and re.search(rf"(?<!\w){target:08X}[,)]", texts[entry])}
+
+    head = ["#define RACE_NATIVE_WORKER 1"] if variant else []
+    head.append('#include "native_runtime.h"')
+    total, before, parts = sum(len(functions[entry].insns) for entry in entries), 0, [[] for _ in range(count)]
+    for entry in entries:
+        parts[min(before * count // total, count - 1)].append(entry)
+        before += len(functions[entry].insns)
+    for number, own in enumerate(parts):
+        copies, seen, work = set(), {entry for entry in own if not inlined(entry)}, [target for entry in own for target in called(entry)]
+        while work:
+            target = work.pop()
+            if target not in seen:
+                seen.add(target)
+                if inlined(target) or len(functions[target].insns) <= COPY_INSTRUCTIONS:
+                    copies.add(target)
+                    work.extend(called(target))
+        lines = head + [f"#define race_native_{variant}{entry:08X} race_native_{variant}copy_{entry:08X}" for entry in sorted(copies)]
+        lines += [f"NX_FUNC({entry:08X});" for entry in sorted(seen - copies)]
+        kind = {entry: "static inline __attribute__((always_inline)) " if inlined(entry) else "static " for entry in copies}
+        lines += [f"{kind[entry]}NX_FUNC({entry:08X});" for entry in sorted(copies)]
+        lines += [texts[entry].replace("NX_FUNC(", kind[entry] + "NX_FUNC(", 1) for entry in sorted(copies)]
+        lines += [texts[entry] for entry in own if entry not in copies]
+        # The function itself, for the table and the other part, under its own name after everything that uses the copy.
+        for entry in own:
+            if entry in copies:
+                lines += [f"#undef race_native_{variant}{entry:08X}", texts[entry]]
+        tick.update(out / f"native_functions_{variant}{number}.c", "\n".join(lines) + "\n")
+    tick.update(out / f"native_functions_{variant}table.c",
+                "\n".join(head + [f"NX_FUNC({entry:08X});" for entry in entries] + table) + "\n")
 
 
 def main():
@@ -893,10 +1065,30 @@ def main():
         raise SystemExit(f"no lifted pages in {pages}")
     program = Program(exe, checkout, names, special_addresses(sources), lifted)
     handlers = event_handlers(program.sections)
-    functions, rejected = closure(program, set(TICK_ROOTS) | set(EXPLORE_ROOTS) | set(handlers))
+    roots = set(TICK_ROOTS) | set(EXPLORE_ROOTS) | set(handlers)
+    functions, rejected = closure(program, roots)
+    # 11.40: the call targets come from a search for E8 bytes, which also finds them inside other instructions: `mov [ebp - 0x18], 2`
+    # made the branch 0x48c9ad of stdMath_SinCosFast a function of its own, and its hand-over waited for a return address that is none.
+    inside = {address + i for function in functions.values() for address, ins in function.insns.items() for i in range(1, ins.size)}
+    called = {target for function in functions.values() for target in function.calls}
+    false_entries = {entry for entry in functions if entry not in names and entry not in roots and entry not in called
+                     and program.call_sites(entry) and all(site in inside for site in program.call_sites(entry))}
+    if false_entries:
+        print("Not functions (E8 inside an instruction): " + ", ".join(f"{entry:08x}" for entry in sorted(false_entries)))
+        program.entries -= false_entries
+        functions, rejected = closure(program, roots)
     accepted = sorted(set(functions) - rejected)
 
     out.mkdir(parents=True, exist_ok=True)
+    # 11.40: CPU2 draws; its variant holds the call trees of the scene, the HUD and the face lists only (a fifth of the code).
+    worker = set()
+    work = [entry for entry in WORKER_ROOTS | WORKER_ENTRIES if entry in functions]
+    while work:
+        entry = work.pop()
+        if entry not in worker:
+            worker.add(entry)
+            function = functions[entry]
+            work.extend(target for target in function.calls | function.tails if target in functions)
     code = ['#include "native_runtime.h"', ""]
     code.extend(f"NX_FUNC({entry:08X});" for entry in accepted)
     code.append("")
@@ -904,7 +1096,13 @@ def main():
     texts = {}
     for entry in accepted:
         texts[entry] = translate_function(program, functions[entry], set(accepted), functions)
-        code.append(texts[entry])
+        # Changes to the game wished by the user, at one instruction each: (function, line, new line).
+        for changed_entry, line, changed in GAME_CHANGES:
+            if changed_entry == entry:
+                if texts[entry].count(line) != 1:
+                    raise SystemExit(f"game change: {texts[entry].count(line)} places for {line}")
+                texts[entry] = texts[entry].replace(line, changed)
+        code.append(texts[entry] if entry in worker else "#if !RACE_NATIVE_WORKER\n" + texts[entry] + "\n#endif")
         instructions += len(functions[entry].insns)
     # A function may hand over to the old path if it does so itself or calls one that may.
     # NX_ICALL may hand over or run a callee that does.
@@ -921,33 +1119,28 @@ def main():
                    for t in function.calls | function.tails):
                 may_yield.add(entry)
                 changed = True
-    code.extend(["#if !RACE_NATIVE_SHADOW && !RACE_NATIVE_WORKER",
+    table = ["#if !RACE_NATIVE_SHADOW && !RACE_NATIVE_WORKER",
                  "const uint32_t race_native_layout[] = {sizeof(CPU), offsetof(CPU, eax), offsetof(CPU, edi),",
                  "    offsetof(CPU, cf), offsetof(CPU, st), offsetof(CPU, fpu_top), offsetof(CPU, fpu_valid),",
                  "    offsetof(CPU, fpu_sw), offsetof(CPU, fs_base)};",
                  "const uint32_t race_native_bridged[] = {"
                  + ", ".join(f"0x{a:08X}u" for a in sorted(BRIDGED)) + "};",
-                 f"const unsigned race_native_bridged_count = {len(BRIDGED)};", "#endif"])
-    code.append("const RaceNativeEntry NX_TABLE[] = {")
-    code.extend(f"    {{0x{entry:08X}u, NX_NAME({entry:08X}), "
+                 f"const unsigned race_native_bridged_count = {len(BRIDGED)};", "#endif"]
+    table.append("const RaceNativeEntry NX_TABLE[] = {")
+    table.extend(("" if entry in worker else "#if !RACE_NATIVE_WORKER\n")
+                + f"    {{0x{entry:08X}u, NX_NAME({entry:08X}), "
                 f"{(NX_ENTRY_SITE if functions[entry].entry_site else 0) | (NX_MAY_YIELD if entry in may_yield else 0)}u}},"
-                for entry in accepted)
-    code.append("};")
-    code.append(f"const unsigned NX_TABLE_COUNT = {len(accepted)};")
-    text = "\n".join(code) + "\n"
-    # Changes to the game wished by the user, at one instruction each: (line, new line).
-    for line, changed in (
-        # Opponents on the minimap red instead of yellow: green 255 -> 0 for dot type 2 (0x0044ff30).
-        ("push32(c, 0xFFu); /* 0045004f push 0xff */", "push32(c, 0x0u); /* 0045004f push 0 (port: red opponents) */"),
-    ):
-        if text.count(line) != 1:
-            raise SystemExit(f"game change: {text.count(line)} places for {line}")
-        text = text.replace(line, changed)
-    tick.update(out / "native_functions.c", text)
+                + ("" if entry in worker else "\n#endif") for entry in accepted)
+    table.append("};")
+    table.append("const unsigned NX_TABLE_COUNT = sizeof(NX_TABLE) / sizeof(*NX_TABLE);")
+    # Everything in one file: for the shadow variant and the tools. The game is compiled from the parts below.
+    tick.update(out / "native_functions.c", "\n".join(code + table) + "\n")
     tick.update(out / "native_functions_shadow.c",
-                '#define RACE_NATIVE_SHADOW 1\n#include "native_functions.c"\n')
-    tick.update(out / "native_functions_worker.c",
-                '#define RACE_NATIVE_WORKER 1\n#include "native_functions.c"\n')
+                '#define RACE_NATIVE_SHADOW 1\n#if VITA_GOG_NATIVE_SHADOW\n#include "native_functions.c"\n#else\n'
+                '/* CMake option VITA_GOG_NATIVE_SHADOW: only for the marker native-shadow (11.40). */\n'
+                '#include "native_runtime.h"\nconst RaceNativeEntry NX_TABLE[1] = {{0}};\nconst unsigned NX_TABLE_COUNT = 0;\n#endif\n')
+    write_parts(out, "", accepted, PARTS, texts, functions, table)
+    write_parts(out, "worker_", [entry for entry in accepted if entry in worker], WORKER_PARTS, texts, functions, table)
     tick.update(out / "native_cpu.h", native_cpu_header(checkout))
 
     report = []
@@ -974,6 +1167,7 @@ def main():
     entries = accepted
     lines = [f"{entry:08x} {len(functions[entry].insns)} {names.get(entry, '?')}" for entry in entries]
     tick.update(out / "native_entries.txt", "\n".join(lines) + "\n")
+    print(f"CPU2: {len(worker & set(accepted))} functions, {sum(len(functions[e].insns) for e in worker & set(accepted))} x86 instructions")
     print(f"Native functions: {len(accepted)} of {len(functions)} in the closure, {instructions} x86 instructions")
     print(f"Hand over to the old path: {len(may_yield)}, special entry: "
           f"{sum(functions[e].entry_site for e in accepted)}")

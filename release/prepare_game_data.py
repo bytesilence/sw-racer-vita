@@ -108,6 +108,7 @@ def main():
     parser.add_argument("--output", default=".", help="where to create the folder SW_RACER (default: current folder)")
     parser.add_argument("--with-saves", action="store_true",
                         help="also copy your PC pilots and progress (data/player) to continue on the Vita")
+    parser.add_argument("--part-of-build", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--force", action="store_true", help="replace an existing SW_RACER folder in the output folder")
     args = parser.parse_args()
     sys.stdout.reconfigure(line_buffering=True)  # progress and errors in the right order, also when piped
@@ -238,9 +239,10 @@ def main():
               % len(skipped_saves))
     if unknown:
         print("Left out %d files that are not part of the GOG release, e.g. %s." % (len(unknown), unknown[0]))
-    print()
-    print("Next: copy the folder %s to ux0:data/ on the Vita (VitaShell, USB is faster than FTP)." % OUTPUT_FOLDER)
-    print("It must look like this: ux0:data/%s/%s and ux0:data/%s/data/..." % (OUTPUT_FOLDER, EXE_NAME, OUTPUT_FOLDER))
+    if not args.part_of_build:
+        print()
+        print("Next: copy the folder %s to ux0:data/ on the Vita (VitaShell, USB is faster than FTP)." % OUTPUT_FOLDER)
+        print("It must look like this: ux0:data/%s/%s and ux0:data/%s/data/..." % (OUTPUT_FOLDER, EXE_NAME, OUTPUT_FOLDER))
 
 
 if __name__ == "__main__":

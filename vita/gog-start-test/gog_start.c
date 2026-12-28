@@ -13,6 +13,7 @@
 #include "scene_tick_probe.h"
 #include "write_set.h"
 #include "race_view_serial.h"
+#include "unicorn_ledger.h"
 #include "world_renderer.h"
 #include "wide_view.h"
 #include <psp2/io/fcntl.h>
@@ -24,17 +25,14 @@
 #if VITA_GOG_WORLD_CULL
 #include "world_cull.h"
 #endif
-#if VITA_GOG_POD_PROXIMITY
-#include "pod_proximity_live.h"
-#endif
 #if VITA_GOG_SPLINE_MATRIX
 #include "spline_matrix_live.h"
 #endif
-#if VITA_GOG_RACE_ROTATION
-#include "race_rotation_live.h"
-#endif
 #if VITA_GOG_RACE_TICK
 #include "race_tick.h"
+#if VITA_GOG_FRAME_GAP
+#include "frame_gap.h"
+#endif
 #if VITA_GOG_RACE_PLAY
 #include "static_track.h"
 #include "menu_quad.h"
@@ -45,9 +43,6 @@
 #endif
 #if VITA_GOG_TRACK_CACHE
 #include "track_cache.h"
-#endif
-#if VITA_GOG_POD_CONTACT
-#include "pod_contact_live.h"
 #endif
 #if VITA_GOG_MESH_FACE_BATCH
 #include "mesh_face_batch.h"
@@ -84,9 +79,6 @@
 #endif
 #if VITA_GOG_LIGHT_REPLAY
 #include "light_replay.h"
-#endif
-#if VITA_GOG_LIGHT_LIVE
-#include "light_live.h"
 #endif
 #include "vita_graphics.h"
 #include "win32_draw.h"
@@ -393,36 +385,36 @@ static const struct {
     unsigned import;
     uint32_t return_address;
     uint32_t args[4];
-} expected_calls[] = {
-    {GET_VERSION,           0x004a0a8c, {0}},
-    {HEAP_CREATE,           0x004a312f, {0, 0x1000, 0}},
-    {VIRTUAL_ALLOC,         0x004a31a7, {0, RESERVATION_CAPACITY, MEM_RESERVE, PAGE_READWRITE}},
-    {VIRTUAL_ALLOC,         0x004a31c0, {RESERVATION_BASE, 0x10000, MEM_COMMIT, PAGE_READWRITE}},
-    {INIT_CRITICAL_SECTION, 0x004a164f, {0x00dfaae8}},
-    {INIT_CRITICAL_SECTION, 0x004a1658, {0x00dfab18}},
-    {INIT_CRITICAL_SECTION, 0x004a1661, {0x00dfab00}},
-    {INIT_CRITICAL_SECTION, 0x004a1669, {0x00dfaad0}},
-    {TLS_ALLOC,             0x004a3c4c, {0}},
-    {ENTER_CRITICAL_SECTION, 0x004a16e3, {0x00dfab00}},
-    {LEAVE_CRITICAL_SECTION, 0x004a1704, {0x00dfab00}},
-    {TLS_SET_VALUE,         0x004a3c75, {0}}, // The second argument is allocated by the guest.
-    {GET_CURRENT_THREAD_ID, 0x004a3c88, {0}},
-    {HEAP_ALLOC,            0x0049f332, {STARTUP_HEAP_HANDLE, 0, CRT_IO_SIZE}},
-    {GET_STARTUP_INFO,      0x004a3e50, {0}}, // The output pointer is on the guest stack.
-    {GET_STD_HANDLE,        0x004a3f91, {(uint32_t)STD_INPUT_HANDLE}},
-    {GET_FILE_TYPE,         0x004a3f9f, {STD_HANDLE_BASE}},
-    {GET_STD_HANDLE,        0x004a3f91, {(uint32_t)STD_OUTPUT_HANDLE}},
-    {GET_FILE_TYPE,         0x004a3f9f, {STD_HANDLE_BASE + 1}},
-    {GET_STD_HANDLE,        0x004a3f91, {(uint32_t)STD_ERROR_HANDLE}},
-    {GET_FILE_TYPE,         0x004a3f9f, {STD_HANDLE_BASE + 2}},
-    {SET_HANDLE_COUNT,      0x004a3fe4, {CRT_IO_ENTRIES}},
-    {ENTER_CRITICAL_SECTION, 0x004a16e3, {0x00dfab00}},
-    {LEAVE_CRITICAL_SECTION, 0x004a1704, {0x00dfab00}},
-    {ENTER_CRITICAL_SECTION, 0x004a16e3, {0x00dfaae8}},
-    {INIT_CRITICAL_SECTION, 0x004a16b9, {0}}, // The guest allocates the locale lock.
-    {LEAVE_CRITICAL_SECTION, 0x004a1704, {0x00dfaae8}},
-    {ENTER_CRITICAL_SECTION, 0x004a16e3, {0}}, // Enters the new locale lock.
-    {GET_ACP,               0x004a53eb, {0}},
+} expected_calls[] = {  // Without leading zeros: only return addresses of the start, no dispatch addresses (generator).
+    {GET_VERSION,           0x4a0a8c, {0}},
+    {HEAP_CREATE,           0x4a312f, {0, 0x1000, 0}},
+    {VIRTUAL_ALLOC,         0x4a31a7, {0, RESERVATION_CAPACITY, MEM_RESERVE, PAGE_READWRITE}},
+    {VIRTUAL_ALLOC,         0x4a31c0, {RESERVATION_BASE, 0x10000, MEM_COMMIT, PAGE_READWRITE}},
+    {INIT_CRITICAL_SECTION, 0x4a164f, {0x00dfaae8}},
+    {INIT_CRITICAL_SECTION, 0x4a1658, {0x00dfab18}},
+    {INIT_CRITICAL_SECTION, 0x4a1661, {0x00dfab00}},
+    {INIT_CRITICAL_SECTION, 0x4a1669, {0x00dfaad0}},
+    {TLS_ALLOC,             0x4a3c4c, {0}},
+    {ENTER_CRITICAL_SECTION, 0x4a16e3, {0x00dfab00}},
+    {LEAVE_CRITICAL_SECTION, 0x4a1704, {0x00dfab00}},
+    {TLS_SET_VALUE,         0x4a3c75, {0}}, // The second argument is allocated by the guest.
+    {GET_CURRENT_THREAD_ID, 0x4a3c88, {0}},
+    {HEAP_ALLOC,            0x49f332, {STARTUP_HEAP_HANDLE, 0, CRT_IO_SIZE}},
+    {GET_STARTUP_INFO,      0x4a3e50, {0}}, // The output pointer is on the guest stack.
+    {GET_STD_HANDLE,        0x4a3f91, {(uint32_t)STD_INPUT_HANDLE}},
+    {GET_FILE_TYPE,         0x4a3f9f, {STD_HANDLE_BASE}},
+    {GET_STD_HANDLE,        0x4a3f91, {(uint32_t)STD_OUTPUT_HANDLE}},
+    {GET_FILE_TYPE,         0x4a3f9f, {STD_HANDLE_BASE + 1}},
+    {GET_STD_HANDLE,        0x4a3f91, {(uint32_t)STD_ERROR_HANDLE}},
+    {GET_FILE_TYPE,         0x4a3f9f, {STD_HANDLE_BASE + 2}},
+    {SET_HANDLE_COUNT,      0x4a3fe4, {CRT_IO_ENTRIES}},
+    {ENTER_CRITICAL_SECTION, 0x4a16e3, {0x00dfab00}},
+    {LEAVE_CRITICAL_SECTION, 0x4a1704, {0x00dfab00}},
+    {ENTER_CRITICAL_SECTION, 0x4a16e3, {0x00dfaae8}},
+    {INIT_CRITICAL_SECTION, 0x4a16b9, {0}}, // The guest allocates the locale lock.
+    {LEAVE_CRITICAL_SECTION, 0x4a1704, {0x00dfaae8}},
+    {ENTER_CRITICAL_SECTION, 0x4a16e3, {0}}, // Enters the new locale lock.
+    {GET_ACP,               0x4a53eb, {0}},
 };
 
 enum {
@@ -768,7 +760,8 @@ typedef struct {
     uint64_t audio_draw_began;
     unsigned audio_draw_published;
     Win32WaveInfo registered_wave, *pending_wave;
-    unsigned native_waves, missing_waves;
+    unsigned native_waves, missing_waves, searched_waves;  // searched_waves: 11.43, on_search_wave
+    uint64_t first_wave_us, last_wave_us;
     bool cached_paths_reported;
 #endif
     GuestHeap win32_heap;
@@ -1878,9 +1871,6 @@ static bool run_import(uc_engine *uc, Probe *probe, unsigned id, const uint32_t 
 #if VITA_GOG_FACE_PACK
         face_pack_race_start();
 #endif
-#if VITA_GOG_LIGHT_LIVE
-        light_live_start();
-#endif
 #if VITA_GOG_MODEL_COLOR
         model_color_race_start();
 #endif
@@ -1895,12 +1885,6 @@ static bool run_import(uc_engine *uc, Probe *probe, unsigned id, const uint32_t 
 #endif
 #if VITA_GOG_COLLISION_LIVE
         if (!probe->original_vehicle_session) collision_live_race_start();
-#endif
-#if VITA_GOG_POD_CONTACT
-        if (!probe->original_vehicle_session) pod_contact_race_start();
-#endif
-#if VITA_GOG_POD_PROXIMITY
-        if (!probe->original_vehicle_session) pod_proximity_race_start();
 #endif
 #if VITA_GOG_WORLD_CULL
         world_cull_race_start();
@@ -2213,6 +2197,43 @@ enum {
     NATIVE_WAVE_HEADER = 0x74340000,
 };
 
+static bool read_guest_text(uc_engine *uc, uint32_t address, char *text, size_t capacity)
+{
+    if (uc_mem_read(uc, address, text, capacity) != UC_ERR_OK) return false;
+    return memchr(text, 0, capacity) != NULL;
+}
+
+// 11.43: swrSound_RegisterSound (0x4227e0) builds its list of folders and a path in each folder with sprintf, for each of the 1167
+// sounds of sounds.map: 10 of the 11.4 million instructions of the whole list (tools/auswertung/klangliste-pruefen.py), about 4 s at
+// the start. The port searches its own list of the files instead. The game goes on behind the search and makes the entry, its number
+// and its place in the hash table. Marker sound-search-emulated: as until 11.42. Written without leading zeros (special addresses).
+enum { REGISTER_WAVE_SEARCH = 0x4228e3, REGISTER_WAVE_FOUND = 0x422987, REGISTER_WAVE_NOT_FOUND = 0x42298c };
+static void on_search_wave(uc_engine *uc, uint64_t address, uint32_t size, void *data)
+{
+    enum { FOLDERS_22K = 0x4b7558, FOLDERS_11K = 0x4b751c, QUALITY_22K = 0x4b6d14, MUSIC_ROOT = 0xe9f300, MUSIC = 0x4b74f4,
+        VOICE_ROOT = 0x4d55cc, VOICE = 0x4b7508, WAVE_FILE = 0x10 };
+    (void)address;
+    (void)size;
+    Probe *probe = data;
+    uint32_t sp, name_at, quality;
+    char name[64], base[96], music_root[64], music[64], voice_root[64], voice[64], folders[sizeof(base) + 4 * 64];
+    if (uc_reg_read(uc, UC_X86_REG_ESP, &sp) != UC_ERR_OK || uc_reg_read(uc, UC_X86_REG_EDI, &name_at) != UC_ERR_OK
+        || uc_mem_read(uc, QUALITY_22K, &quality, sizeof(quality)) != UC_ERR_OK || !read_guest_text(uc, name_at, name, sizeof(name))
+        || !read_guest_text(uc, quality ? FOLDERS_22K : FOLDERS_11K, base, sizeof(base))
+        || !read_guest_text(uc, MUSIC_ROOT, music_root, sizeof(music_root)) || !read_guest_text(uc, MUSIC, music, sizeof(music))
+        || !read_guest_text(uc, VOICE_ROOT, voice_root, sizeof(voice_root)) || !read_guest_text(uc, VOICE, voice, sizeof(voice))) return;
+    snprintf(folders, sizeof(folders), "%s;%s%s;%s%s", base, music_root, music, voice_root, voice);
+    unsigned missing;
+    const Win32WaveProbe found = win32_file_search_wave(&probe->files, folders, name, &probe->registered_wave, &missing);
+    if (found == WIN32_WAVE_FALLBACK) return;
+    const uint32_t file = NATIVE_WAVE_HEADER, next = found == WIN32_WAVE_READY ? REGISTER_WAVE_FOUND : REGISTER_WAVE_NOT_FOUND;
+    if ((found == WIN32_WAVE_READY && uc_mem_write(uc, sp + WAVE_FILE, &file, sizeof(file)) != UC_ERR_OK)
+        || uc_reg_write(uc, UC_X86_REG_EIP, &next) != UC_ERR_OK) return;
+    probe->native_waves += found == WIN32_WAVE_READY;
+    probe->missing_waves += missing;
+    ++probe->searched_waves;
+}
+
 // swrSound_RegisterSound uses its file only for the WAVE header. Leave bank
 // allocation, fallback search order and descriptor calculations in the game.
 static void on_register_wave(uc_engine *uc, uint64_t address, uint32_t size, void *data)
@@ -2223,6 +2244,8 @@ static void on_register_wave(uc_engine *uc, uint64_t address, uint32_t size, voi
         || uc_mem_read(uc, sp, &arg, sizeof(arg)) != UC_ERR_OK) return;
     uint32_t result = 0;
     if (address == REGISTER_WAVE_HEADER_RETURN) {
+        probe->last_wave_us = sceKernelGetProcessTimeWide();
+        if (!probe->first_wave_us) probe->first_wave_us = probe->last_wave_us;
         if (probe->pending_wave && arg != NATIVE_WAVE_HEADER) {
             Win32WaveInfo wave;
             uint32_t out[4];
@@ -2347,6 +2370,16 @@ static bool install_wave_probe(uc_engine *uc, Probe *probe)
     for (unsigned i = 0; i < sizeof(calls) / sizeof(calls[0]); ++i) {
         uc_hook hook;
         if (uc_hook_add(uc, &hook, UC_HOOK_CODE, on_register_wave, probe, calls[i].site, calls[i].site) != UC_ERR_OK) return false;
+    }
+    if (sceIoRemove("ux0:/data/SW_RACER/sound-search-emulated.txt") < 0) {
+        // mov eax, [0x4b6d14] at the start of the search, mov ebx, 1 and test ebx, ebx behind it
+        static const uint8_t search[] = {0xa1, 0x14, 0x6d, 0x4b, 0x00}, behind[] = {0xbb, 1, 0, 0, 0, 0x85, 0xdb};
+        uint8_t start[sizeof(search)], end[sizeof(behind)];
+        uc_hook hook;
+        if (uc_mem_read(uc, REGISTER_WAVE_SEARCH, start, sizeof(start)) == UC_ERR_OK && !memcmp(start, search, sizeof(start))
+            && uc_mem_read(uc, REGISTER_WAVE_FOUND, end, sizeof(end)) == UC_ERR_OK && !memcmp(end, behind, sizeof(end))
+            && uc_hook_add(uc, &hook, UC_HOOK_CODE, on_search_wave, probe, REGISTER_WAVE_SEARCH, REGISTER_WAVE_SEARCH) != UC_ERR_OK)
+            return false;
     }
     static const uint8_t load[] = {0x56, 0x57, 0x8b, 0x7c, 0x24, 0x10};
     uint8_t actual[sizeof(load)];
@@ -2557,8 +2590,9 @@ static void on_com_method_body(uc_engine *uc, uint64_t address, uint32_t size, v
             if (!preceding_frames) {
                 win32_files_save_wave_cache(&probe->files, log);
                 win32_files_report_cached_paths(&probe->files, log, "startup");
-                fprintf(log, "startup_first_frame_us=%" PRIu64 " native_waves=%u missing_waves=%u\n",
-                    sceKernelGetProcessTimeWide() - probe->guest_started, probe->native_waves, probe->missing_waves);
+                fprintf(log, "startup_first_frame_us=%" PRIu64 " native_waves=%u missing_waves=%u searched_waves=%u"
+                    " sound_list_us=%" PRIu64 "\n", sceKernelGetProcessTimeWide() - probe->guest_started, probe->native_waves,
+                    probe->missing_waves, probe->searched_waves, probe->last_wave_us - probe->first_wave_us);
                 fflush(log);
             }
 #endif
@@ -2581,9 +2615,6 @@ static void on_com_method_body(uc_engine *uc, uint64_t address, uint32_t size, v
 #if VITA_GOG_LIGHT_REPLAY
             light_replay_present(uc, detailed_frame);
 #endif
-#if VITA_GOG_LIGHT_LIVE
-            light_live_present(detailed_frame);
-#endif
 #if VITA_GOG_MODEL_COLOR
             model_color_present(detailed_frame);
 #endif
@@ -2599,17 +2630,8 @@ static void on_com_method_body(uc_engine *uc, uint64_t address, uint32_t size, v
 #if VITA_GOG_COLLISION_LIVE
             if (!probe->original_vehicle_session) collision_live_present(detailed_frame);
 #endif
-#if VITA_GOG_POD_CONTACT
-            if (!probe->original_vehicle_session) pod_contact_present(detailed_frame);
-#endif
-#if VITA_GOG_POD_PROXIMITY
-            if (!probe->original_vehicle_session) pod_proximity_present(detailed_frame);
-#endif
 #if VITA_GOG_SPLINE_MATRIX
             if (!probe->original_vehicle_session) spline_matrix_present(driving, detailed_frame);
-#endif
-#if VITA_GOG_RACE_ROTATION
-            if (!probe->original_vehicle_session) race_rotation_present(driving, detailed_frame);
 #endif
 #if VITA_GOG_LIVE_INDEX_CACHE
             vita_graphics_index_present(log, detailed_frame);
@@ -2630,6 +2652,7 @@ static void on_com_method_body(uc_engine *uc, uint64_t address, uint32_t size, v
                 race_tick_scene_present(probe->draw.drawn_batches, probe->draw.drawn_triangles);
 #endif
             win32_files_report_wave_io(&probe->files, log);
+            win32_files_report_pictures(&probe->files, log);
 #if VITA_GOG_RACE_PLAY
             if (probe->input.drive_override && !probe->cached_paths_reported) {
                 win32_files_report_cached_paths(&probe->files, log, "race-start");
@@ -2814,9 +2837,15 @@ static void on_com_method(uc_engine *uc, uint64_t address, uint32_t size, void *
 {
 #if VITA_GOG_RACE_PLAY
     const uint32_t outside_before = race_tick_outside_phase(RACE_OUTSIDE_HOST);
+    // The end of the picture behind the flip is in none of the two time counters; the ledger of the emulator takes it as host time.
+    enum { SURFACE_FLIP = WIN32_DRAW_THUNK_BASE + (WIN32_DIRECTDRAW_SURFACE4 * WIN32_DRAW_METHOD_SLOTS + 11) * WIN32_DRAW_THUNK_STRIDE };
+    const Probe *const probe = data;
+    const uint64_t began = address == SURFACE_FLIP ? sceKernelGetSystemTimeWide() : 0;
+    const uint64_t counted = probe->graphics_host_us + probe->win32_host_us;
 #endif
     on_com_method_body(uc, address, size, data);
 #if VITA_GOG_RACE_PLAY
+    if (began) unicorn_ledger_host(sceKernelGetSystemTimeWide() - began - (probe->graphics_host_us + probe->win32_host_us - counted));
     race_tick_outside_phase(outside_before);
 #endif
 }
@@ -3120,6 +3149,31 @@ bool race_tick_direct_host(uint32_t pc)
             || (method / WIN32_INPUT_METHOD_SLOTS == 2 && (slot == 9 || slot == 25)));
 }
 
+// 11.37: the calls of the loaders and the menus (texture and model loading of the workshop: 0.2 ms of emulator per call). The same C
+// as behind the thunks (run_import, win32_draw_call); none of them calls back into the game.
+RaceMenuHost race_tick_direct_menu_host(uint32_t pc)
+{
+    if (pc < IMPORT_BASE) return RACE_MENU_HOST_NONE;
+    if (pc < IMPORT_BASE + IMPORT_COUNT * IMPORT_STRIDE) {
+        if ((pc - IMPORT_BASE) % IMPORT_STRIDE) return RACE_MENU_HOST_NONE;
+        switch ((pc - IMPORT_BASE) / IMPORT_STRIDE) {
+        case READ_FILE: return RACE_MENU_HOST_FILE_READ;
+        case HEAP_ALLOC: case HEAP_FREE: return RACE_MENU_HOST_HEAP;
+        case CREATE_FILE: case SET_FILE_POINTER: case CLOSE_HANDLE: case GET_FILE_TYPE: return RACE_MENU_HOST_FILE;
+        default: return RACE_MENU_HOST_NONE;
+        }
+    }
+    const uint32_t offset = pc - WIN32_DRAW_THUNK_BASE;
+    if (pc < WIN32_DRAW_THUNK_BASE || pc >= WIN32_INPUT_THUNK_BASE || offset % WIN32_DRAW_THUNK_STRIDE) return RACE_MENU_HOST_NONE;
+    const unsigned method = offset / WIN32_DRAW_THUNK_STRIDE;
+    const unsigned interface = method / WIN32_DRAW_METHOD_SLOTS, slot = method % WIN32_DRAW_METHOD_SLOTS;
+    const bool draw = interface == WIN32_DIRECTDRAW_SURFACE4 ? slot <= 2 || slot == 25 || slot == 32  // QueryInterface … Release, Lock, Unlock
+        : interface == WIN32_D3D_TEXTURE2 ? slot <= 2 || slot == 5                                      // … Load
+        : interface == WIN32_D3D_DEVICE3 ? slot == 25                                                   // SetTransform
+        : interface == WIN32_DIRECTDRAW4 && slot == 6;                                                  // CreateSurface
+    return draw ? RACE_MENU_HOST_DRAW : RACE_MENU_HOST_NONE;
+}
+
 static bool direct_host_call(uc_engine *uc, Probe *probe, uint32_t pc, uint32_t sp, uint32_t *result, unsigned *argument_bytes)
 {
     const bool input = pc >= WIN32_INPUT_THUNK_BASE;
@@ -3140,6 +3194,7 @@ static bool direct_host_call(uc_engine *uc, Probe *probe, uint32_t pc, uint32_t 
         if (callback.address) probe->mismatch = true;
     } else {
         ++probe->import_calls[id];
+        probe->log_import = false;
         if (window_exports[id].call != 0) {
             // As inspect_import: the cursor belongs to the window code (09.85 took the empty default, the menu pointer jumped to 0, 0).
             Win32WindowCallback callback;
@@ -3177,7 +3232,8 @@ static bool race_tick_draw(uc_engine *uc, void *user, uint32_t pc, uint32_t sp,
 #endif
 #if VITA_GOG_RACE_PLAY
     if (!late_producer && (pc < WIN32_DRAW_THUNK_BASE || pc >= WIN32_INPUT_THUNK_BASE))
-        return race_tick_direct_host(pc) && direct_host_call(uc, user, pc, sp, result, argument_bytes);
+        return (race_tick_direct_host(pc) || (race_tick_menu_host_allowed() && race_tick_direct_menu_host(pc) != RACE_MENU_HOST_NONE))
+            && direct_host_call(uc, user, pc, sp, result, argument_bytes);
 #endif
     const uint32_t offset = pc - WIN32_DRAW_THUNK_BASE;
     const unsigned method = offset / WIN32_DRAW_THUNK_STRIDE;
@@ -3189,7 +3245,8 @@ static bool race_tick_draw(uc_engine *uc, void *user, uint32_t pc, uint32_t sp,
         (interface == WIN32_DIRECTDRAW_SURFACE4 && (slot == 25 || slot == 32))
         || (interface == WIN32_D3D_DEVICE3 && (slot == 9 || slot == 10 || slot == 12 || slot == 25 || slot == 26))
         || (interface == WIN32_D3D_VIEWPORT3 && (slot == 16 || slot == 17)));
-    const bool host_method = !late_producer && race_tick_direct_host(pc);
+    const bool host_method = !late_producer && (race_tick_direct_host(pc)
+        || (race_tick_menu_host_allowed() && race_tick_direct_menu_host(pc) == RACE_MENU_HOST_DRAW));
 #else
     const bool view_method = false, host_method = false;
 #endif
@@ -3568,7 +3625,25 @@ static bool execute_guest_range_inner(uc_engine *uc, Probe *probe, uint32_t next
 #endif
 #if VITA_GOG_RACE_PLAY
         const uint32_t outside_before = race_tick_outside_phase(RACE_OUTSIDE_GUEST);
-        const uc_err result = race_view_guest_execute(uc, next, until, limit);
+        uc_err result = UC_ERR_OK;
+#if VITA_GOG_FRAME_GAP
+        // 11.41: the code of a race picture between the regions runs translated; what comes back looks as after the emulator.
+        const FrameGapResult gap = until || guest_range_depth != 1 ? FRAME_GAP_NONE
+            : frame_gap_run(uc, &next, &probe->input.race_active, race_tick_draw, probe);
+        if (gap == FRAME_GAP_FAILED) {
+            race_tick_outside_phase(outside_before);
+            return false;
+        }
+        if (gap == FRAME_GAP_NONE)
+#endif
+        {
+            unicorn_ledger_begin(!until ? LEDGER_MAIN : until == CALLBACK_RETURN ? LEDGER_CALLBACK : LEDGER_BRIDGE,
+                until && until != CALLBACK_RETURN ? race_tick_region_now() : 0, next);
+            result = race_view_guest_execute(uc, next, until, limit);
+            unicorn_ledger_end();
+        }
+        // Unicorn removes the translated stop at `until` itself, by the byte before it; that byte is on another page here (11.43).
+        if (until && !(until & 0xfff)) race_view_guest_invalidate(uc, until, (uint64_t)until + 1);
         race_tick_outside_phase(outside_before);
 #else
         const uc_err result = uc_emu_start(uc, next, until, 0, limit);
@@ -3947,12 +4022,6 @@ bool run_gog_start(FILE *exe, FILE *log, const char *executable_path)
             fputs("error=light_replay_hooks\n", log);
         }
 #endif
-#if VITA_GOG_LIGHT_LIVE
-        if (execution_ready && !light_live_install(uc, log, (ClipImage){image, IMAGE_BASE, IMAGE_SIZE})) {
-            execution_ready = false;
-            fputs("error=light_live_hooks\n", log);
-        }
-#endif
 #if VITA_GOG_MODEL_COLOR
         if (execution_ready && !model_color_install(uc, log, (ClipImage){image, IMAGE_BASE, IMAGE_SIZE})) {
             execution_ready = false;
@@ -3983,28 +4052,10 @@ bool run_gog_start(FILE *exe, FILE *log, const char *executable_path)
             fputs("error=collision_live_hooks\n", log);
         }
 #endif
-#if VITA_GOG_POD_CONTACT
-        if (execution_ready && !probe.original_vehicle_session && !pod_contact_install(uc, log, (ClipImage){image, IMAGE_BASE, IMAGE_SIZE})) {
-            execution_ready = false;
-            fputs("error=pod_contact_hooks\n", log);
-        }
-#endif
-#if VITA_GOG_POD_PROXIMITY
-        if (execution_ready && !probe.original_vehicle_session && !pod_proximity_install(uc, log, (ClipImage){image, IMAGE_BASE, IMAGE_SIZE})) {
-            execution_ready = false;
-            fputs("error=pod_proximity_hooks\n", log);
-        }
-#endif
 #if VITA_GOG_SPLINE_MATRIX
         if (execution_ready && !probe.original_vehicle_session && !spline_matrix_install(uc, log, (ClipImage){image, IMAGE_BASE, IMAGE_SIZE})) {
             execution_ready = false;
             fputs("error=spline_matrix_hooks\n", log);
-        }
-#endif
-#if VITA_GOG_RACE_ROTATION
-        if (execution_ready && !probe.original_vehicle_session && !race_rotation_install(uc, log, (ClipImage){image, IMAGE_BASE, IMAGE_SIZE})) {
-            execution_ready = false;
-            fputs("error=race_rotation_hooks\n", log);
         }
 #endif
 #if VITA_GOG_RACE_TICK
@@ -4026,9 +4077,19 @@ bool run_gog_start(FILE *exe, FILE *log, const char *executable_path)
         }
 #endif
         if (execution_ready) {
+#if VITA_GOG_FRAME_GAP
+            frame_gap_open(uc, log);  // every hook is in place
+#endif
             fprintf(log, "stage=execute entry=0x%08x image_size=0x%x\n", ENTRY, IMAGE_SIZE);
             fflush(log);
+#if VITA_GOG_RACE_PLAY
+            unicorn_ledger_open(uc, log, &probe.graphics_host_us, &probe.win32_host_us);
+            unicorn_ledger_begin(LEDGER_MAIN, 0, ENTRY);
+#endif
             uc_err status = uc_emu_start(uc, ENTRY, WIN_MAIN, 0, 100000);
+#if VITA_GOG_RACE_PLAY
+            unicorn_ledger_end();
+#endif
             uint32_t ip = 0;
             bool executed = check(log, "execute", status);
             bool read_ip = check(log, "read_eip", uc_reg_read(uc, UC_X86_REG_EIP, &ip));
@@ -4092,6 +4153,7 @@ bool run_gog_start(FILE *exe, FILE *log, const char *executable_path)
         }
         stop_guest_pc_profile(log);
 #if VITA_GOG_RACE_PLAY
+        unicorn_ledger_close();
         race_report_end();
         win32_draw_deferred_flip_report(&probe.draw);
         report_lap_account(&probe);
@@ -4120,6 +4182,9 @@ bool run_gog_start(FILE *exe, FILE *log, const char *executable_path)
 #endif
         passed = check(log, "close", uc_close(uc)) && passed;
 #if VITA_GOG_RACE_TICK
+#if VITA_GOG_FRAME_GAP
+        frame_gap_report();
+#endif
         race_tick_close();
 #endif
 #if VITA_GOG_RACE_PLAY

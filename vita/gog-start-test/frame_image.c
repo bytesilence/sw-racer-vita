@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include <arm_neon.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/dmac.h>
 #include <psp2/kernel/sysmem.h>
@@ -15,6 +16,7 @@
 // race_native.c: guest page -> host offset for reads and for writes of the translations on the game thread.
 extern uintptr_t race_native_page[1u << 20], race_native_write_page[1u << 20];
 extern uintptr_t race_native_worker_page[1u << 20];
+extern uintptr_t race_tick_inline_reader;  // race_tick.h
 
 enum { PAGE = 4096, MAX_SCENE_PAGES = 768, MAX_CHANGES = 24 * 1024, MAX_FOUND = 64,
     SCRUB_PAGES = 6, LEARN_PAGES = 120, LEARN_FRAMES = 60, SCRUB_SCENE_PAGES = 2 };
@@ -27,6 +29,14 @@ typedef struct {
 } Change;
 
 bool frame_image_tracking;
+// Marker frame-image-trace (11.40, diagnostics, slows the handoff down): which of the tick pages differ from the image at all, and
+// which does CPU2 read? The list only grows during a course, and every page in it is copied for every picture (about 170 pages, 2.4 ms
+// on Spice Mine Run, while both cores do nothing else). The first access of CPU2 to a page in a picture goes the slow way and is noted.
+static bool trace_on;
+static uint32_t trace_pictures, trace_page[FRAME_IMAGE_PAGES], trace_words[FRAME_IMAGE_PAGES], trace_reads[FRAME_IMAGE_PAGES];
+static uint8_t trace_state[FRAME_IMAGE_PAGES];
+static uint64_t trace_changed, trace_read, trace_needed;
+enum { TRACE_TRAPPED = 1, TRACE_READ = 2, TRACE_CHANGED = 4 };
 static FILE *log_file;
 static uint8_t *image, *bases;
 static Change *changes;
@@ -35,6 +45,32 @@ static bool change_overflow, serial_writes;
 static uint32_t generation;
 
 static uint8_t tick_flag[FRAME_IMAGE_PAGES], scene_flag[FRAME_IMAGE_PAGES], local_flag[FRAME_IMAGE_PAGES], mapped_flag[FRAME_IMAGE_PAGES];
+// 11.42: only what changed goes over. The list of tick pages only grows during a course; on Spice Mine Run 185 pages were copied for every
+// picture, 102 of them had changed (marker frame-image-trace). After a handoff the first write to a page goes the slow way again and
+// marks it (dirty_flag). always_flag: pages with writers that note nothing (code in the emulator, block pages of the old path); they are
+// copied in every picture. A clean page is still compared now and then (CHECK): a difference shows such a writer.
+// Marker frame-image-all: every tick page in every picture, as until 11.41.
+static bool copy_all;
+static uint8_t dirty_flag[FRAME_IMAGE_PAGES], always_flag[FRAME_IMAGE_PAGES];
+static uint16_t copy_list[FRAME_IMAGE_PAGES];
+static uint8_t copy_differs[FRAME_IMAGE_PAGES];  // by position in copy_list, written by the thread that compared
+static unsigned check_at;
+enum { CHECK = 0x8000, CHECK_PAGES = 8 };
+// 11.46: writes of the value a page holds already do not open it. Of 148 pages copied for a picture on Spice Mine Run 102 had changed
+// (11.43, 11.40), of 61 pages CPU2 opened 44: a copy costs 15 us while both cores wait, a page of CPU2 41 us (base and comparison).
+// Each skipped write takes the slow way, so a page gets only some of them per picture, then it opens as before. A page that opens after
+// all in EQUAL_HOPELESS pictures in a row is tried again only once in EQUAL_RETRY pictures.
+// Marker image-equal-writes-old: every write opens the page, as until 11.45.
+enum { EQUAL_TICK_MOST = 16, EQUAL_SCENE_MOST = 32, EQUAL_HOPELESS = 8, EQUAL_RETRY = 64 };
+typedef struct {
+    uint8_t writes[FRAME_IMAGE_PAGES];  // in this picture, while the page is closed
+    uint8_t wasted[FRAME_IMAGE_PAGES];  // pictures in a row in which the page opened after all
+    uint16_t tried[FRAME_IMAGE_PAGES];
+    unsigned count, picture;
+    uint64_t skipped, kept, opened;     // writes, pages that stayed closed, pages that opened after equal writes
+} EqualWrites;
+static bool equal_on;
+static EqualWrites equal_tick, equal_scene;
 static uint16_t tick_list[FRAME_IMAGE_PAGES], once_list[FRAME_IMAGE_PAGES], scene_list[MAX_SCENE_PAGES], scene_slot[FRAME_IMAGE_PAGES];
 static unsigned written_slots[MAX_SCENE_PAGES], written_count;
 // Which pages are noted without a change (a read that asked for write access)? Each one costs a copy and a comparison.
@@ -64,7 +100,7 @@ static unsigned scrub_scene;
 
 static struct {
     uint64_t enters, handoffs, joins, tick_pages, once_pages, scene_pages, changes, conflicts, missed, handoff_us, join_us, enter_us,
-        begin_us, end_us, written;
+        begin_us, end_us, written, copied, checked, unnoted;
     unsigned most_tick, most_scene, most_changes;
 } totals;
 
@@ -128,6 +164,24 @@ static void copy_blocks(void *to, const void *from)
     }
 }
 static void copy_dma(void *to, const void *from) { sceDmacMemcpy(to, from, PAGE); }
+static bool same_256(const uint32_t *a, const uint32_t *b);
+// Both sides hold nearly the same (a few words of a page change per picture): reads both and writes only blocks that differ.
+static void copy_changed(void *to, const void *from)
+{
+    uint32_t *out = to;
+    const uint32_t *in = from;
+    for (unsigned word = 0; word < PAGE / 4; word += 64) {
+        if (same_256(in + word, out + word)) continue;
+        for (unsigned i = 0; i < 64; i += 16) {
+            const uint32x4x2_t a = {{vld1q_u32(in + word + i), vld1q_u32(in + word + i + 4)}};
+            const uint32x4x2_t b = {{vld1q_u32(in + word + i + 8), vld1q_u32(in + word + i + 12)}};
+            vst1q_u32(out + word + i, a.val[0]);
+            vst1q_u32(out + word + i + 4, a.val[1]);
+            vst1q_u32(out + word + i + 8, b.val[0]);
+            vst1q_u32(out + word + i + 12, b.val[1]);
+        }
+    }
+}
 
 static void (*copy_page)(void *to, const void *from) = copy_libc;
 
@@ -139,6 +193,7 @@ static void choose_copy(void)
     } ways[] = {
         {"libc", copy_libc}, {"clib", copy_clib}, {"neon128", copy_neon_128}, {"neon256", copy_neon_256}, {"neon448", copy_neon_448},
         {"blocks", copy_blocks}, {"dma", copy_dma},
+        {"changed", copy_changed},  // measured on equal pages: the ways before it have copied them
     };
     enum { PAGES = 384, ROUNDS = 3 };
     uint64_t best = UINT64_MAX;
@@ -159,7 +214,7 @@ static void choose_copy(void)
 }
 
 // One word is moved from NEON to the ARM side per 256 bytes: that move stalls the Cortex-A9.
-static inline bool same_256(const uint32_t *a, const uint32_t *b)
+static bool same_256(const uint32_t *a, const uint32_t *b)
 {
     __builtin_prefetch(a + 64);
     __builtin_prefetch(b + 64);
@@ -214,6 +269,10 @@ bool frame_image_open(FILE *log)
         for (uint32_t at = (arrays[i].start + PAGE - 1) & ~(uint32_t)(PAGE - 1); at + PAGE <= arrays[i].end; at += PAGE)
             local_flag[frame_image_page(at)] = 1;
     fprintf(log, "frame_image=ready bytes=%" PRIu32 " pages=%u\n", bytes, FRAME_IMAGE_PAGES);
+    trace_on = sceIoRemove("ux0:/data/SW_RACER/frame-image-trace.txt") >= 0;
+    copy_all = sceIoRemove("ux0:/data/SW_RACER/frame-image-all.txt") >= 0;
+    equal_on = sceIoRemove("ux0:/data/SW_RACER/image-equal-writes-old.txt") < 0;
+    fprintf(log, "frame_image_pages=%s equal_writes=%s\n", copy_all ? "all" : "changed", equal_on ? "skipped" : "noted");
     choose_copy();
     return true;
 }
@@ -223,8 +282,30 @@ uint32_t frame_image_generation(void)
     return generation;
 }
 
+bool frame_image_tracing(void)
+{
+    return trace_on;
+}
+
+// CPU2 only (race_tick_inline_reader holds the key of its thread while a picture job runs).
+static void trace_access(uint32_t address, size_t bytes)
+{
+#if defined(__arm__)
+    uintptr_t key;
+    __asm__ ("mrc p15, 0, %0, c13, c0, 3" : "=r"(key));
+    if (!race_tick_inline_reader || key != race_tick_inline_reader || !bytes) return;
+#endif
+    const int first = frame_image_page(address), last = frame_image_page(address + (uint32_t)bytes - 1);
+    for (int page = first; page >= 0 && page <= last; ++page) {
+        if (!(trace_state[page] & TRACE_TRAPPED)) continue;
+        trace_state[page] = (uint8_t)((trace_state[page] & ~TRACE_TRAPPED) | TRACE_READ);
+        race_native_worker_page[page_address((unsigned)page) >> 12] &= ~(uintptr_t)1;
+    }
+}
+
 void *frame_image_pointer(uint32_t address, size_t bytes)
 {
+    if (__builtin_expect(trace_on, 0)) trace_access(address, bytes);
     const uint32_t data = address - FRAME_IMAGE_DATA_START, heap = address - FRAME_IMAGE_HEAP_START;
     if (data < FRAME_IMAGE_DATA_END - FRAME_IMAGE_DATA_START)
         return bytes <= FRAME_IMAGE_DATA_END - FRAME_IMAGE_DATA_START - data ? image + data : NULL;
@@ -245,12 +326,19 @@ static bool shared_page(unsigned page)
     return page < FRAME_IMAGE_DATA_PAGES || tick_flag[page] == TICK;
 }
 
+// A tick page nobody has written since the last handoff.
+static bool clean_tick_page(unsigned page)
+{
+    return tick_flag[page] == TICK && !dirty_flag[page] && !always_flag[page] && !copy_all;
+}
+
 // The translations on the game thread write fast only to pages that are already noted.
 void frame_image_protect(void)
 {
     if (!frame_image_tracking) return;
     for (unsigned page = 0; page < FRAME_IMAGE_PAGES; ++page)
-        if (mapped_flag[page] && !local_flag[page] && !tick_flag[page]) race_native_write_page[page_address(page) >> 12] = 1;
+        if (mapped_flag[page] && !local_flag[page] && (!tick_flag[page] || clean_tick_page(page)))
+            race_native_write_page[page_address(page) >> 12] = 1;
 }
 
 static void note_tick_page(unsigned page);
@@ -264,6 +352,7 @@ void frame_image_enter(void)
     }
     for (unsigned i = 0; i < once_count; ++i) tick_flag[once_list[i]] &= (uint8_t)~ONCE;
     once_count = 0;
+    memset(dirty_flag, 0, sizeof(dirty_flag));
     refresh_held = false;
     for (unsigned i = 0; i < scene_count; ++i)
         if (held[i]) copy_page(bases + i * PAGE, image + scene_list[i] * PAGE);
@@ -278,7 +367,11 @@ void frame_image_enter(void)
             0xe29, 0xe2c, 0xe34, 0xe68, 0xe98, 0xe9a, 0xec8, 0xecc,
             // Found later on all three courses (frame_image_missed, 09.74): written by code that does not note its pages.
             0x4c2, 0x4d4, 0x4eb, 0x52f, 0xe67, 0x61000, 0x61010, 0x61011, 0x61012};
-        for (unsigned i = 0; i < sizeof(known) / sizeof(*known); ++i) note_tick_page((unsigned)frame_image_page(known[i] << 12));
+        for (unsigned i = 0; i < sizeof(known) / sizeof(*known); ++i) {
+            const unsigned page = (unsigned)frame_image_page(known[i] << 12);
+            always_flag[page] = 1;
+            note_tick_page(page);
+        }
     }
     ++generation;
     frame_image_protect();
@@ -318,13 +411,15 @@ void frame_image_forget(void)
     unsigned kept = 0;
     for (unsigned i = 0; i < tick_count; ++i) {
         if (tick_list[i] < FRAME_IMAGE_DATA_PAGES) tick_list[kept++] = tick_list[i];
-        else tick_flag[tick_list[i]] = 0;
+        else tick_flag[tick_list[i]] = dirty_flag[tick_list[i]] = always_flag[tick_list[i]] = 0;
     }
     tick_count = kept;
     for (unsigned i = 0; i < scene_count; ++i) scene_flag[scene_list[i]] = 0;
     memset(held, 0, sizeof(held));
     memset(base_taken, 0, sizeof(base_taken));
     memset(page_use, 0, sizeof(page_use));
+    memset(equal_tick.wasted, 0, sizeof(equal_tick.wasted));
+    memset(equal_scene.wasted, 0, sizeof(equal_scene.wasted));
     scene_count = written_count = scene_overflow = found_count = scrub_scene = 0;
     refresh_held = false;
 }
@@ -333,7 +428,7 @@ void frame_image_forget(void)
 void frame_image_forget_all(void)
 {
     frame_image_forget();
-    for (unsigned i = 0; i < tick_count; ++i) tick_flag[tick_list[i]] = 0;
+    for (unsigned i = 0; i < tick_count; ++i) tick_flag[tick_list[i]] = dirty_flag[tick_list[i]] = always_flag[tick_list[i]] = 0;
     tick_count = 0;
 }
 
@@ -378,7 +473,14 @@ void frame_image_settle(void)
 
 static void note_tick_page(unsigned page)
 {
+    if (tick_flag[page] == TICK && !dirty_flag[page]) {
+        dirty_flag[page] = 1;
+        const uint32_t guest = page_address(page) >> 12;
+        race_native_write_page[guest] = race_native_page[guest];
+        return;
+    }
     if (tick_flag[page] || local_flag[page] || !mapped_flag[page]) return;
+    dirty_flag[page] = 1;
     if (serial_writes) {
         tick_flag[page] = ONCE;
         once_list[once_count++] = (uint16_t)page;
@@ -402,6 +504,60 @@ void frame_image_note_tick(uint32_t address, size_t bytes)
     for (int page = first; page <= last; ++page) note_tick_page((unsigned)page);
 }
 
+static bool same_bytes(const void *a, const void *b, size_t bytes)
+{
+    if (bytes == 4) {
+        uint32_t left, right;
+        __builtin_memcpy(&left, a, 4);
+        __builtin_memcpy(&right, b, 4);
+        return left == right;
+    }
+    return memcmp(a, b, bytes) == 0;
+}
+
+bool frame_image_same_value(uint32_t address, const void *in, size_t bytes, bool scene)
+{
+    if (!equal_on || (address & (PAGE - 1u)) + bytes > PAGE) return false;
+    const uint32_t guest = address >> 12;
+    uintptr_t offset = scene ? race_native_worker_page[guest] : race_native_page[guest];
+    // Only pages that wait for their first write: CPU2 may read them, the translations on the game thread may not write to them.
+    if (scene ? (offset & 3) != 2 : (offset & 1) || !(race_native_write_page[guest] & 1)) return false;
+    offset &= ~(uintptr_t)2;
+    const int page = frame_image_page(address);
+    // The very first write always counts: from it the lists know that both sides use the page (shared_page). A page missing there would
+    // keep the changes of CPU2 away from the game.
+    if (page < 0 || (scene ? scene_flag[page] != KNOWN : tick_flag[page] != TICK)
+        || !same_bytes((const void *)((uintptr_t)address + offset), in, bytes)) return false;
+    EqualWrites *const side = scene ? &equal_scene : &equal_tick;
+    uint8_t *const writes = &side->writes[page];
+    if (!*writes) {
+        if (side->wasted[page] >= EQUAL_HOPELESS && (side->picture + (unsigned)page) % EQUAL_RETRY) return false;
+        side->tried[side->count++] = (uint16_t)page;
+    }
+    if (*writes == (scene ? EQUAL_SCENE_MOST : EQUAL_TICK_MOST)) return false;
+    ++*writes;
+    ++side->skipped;
+    return true;
+}
+
+// After a picture of this side, before its page states change.
+static void equal_picture_end(EqualWrites *side, const uint8_t *flags, uint8_t opened)
+{
+    for (unsigned i = 0; i < side->count; ++i) {
+        const unsigned page = side->tried[i];
+        side->writes[page] = 0;
+        if (flags[page] == opened) {
+            ++side->opened;
+            if (side->wasted[page] < UINT8_MAX) ++side->wasted[page];
+        } else {
+            ++side->kept;
+            side->wasted[page] = 0;
+        }
+    }
+    side->count = 0;
+    ++side->picture;
+}
+
 // The tick pages go over in small portions to the game thread and CPU2, whoever has time. A helper on core 0 as the third one made it
 // slower (09.82-09.86: 1.82 instead of 1.47 ms), the memory is the limit. Closed hands out nothing to a thread that wakes up late.
 enum { COPY_PORTION = 4, COPY_CLOSED = 1u << 30 };
@@ -414,7 +570,16 @@ static void copy_portions(void)
         const unsigned first = atomic_fetch_add_explicit(&copy_next, COPY_PORTION, memory_order_acquire);
         if (first >= copy_limit) return;
         const unsigned end = first + COPY_PORTION < copy_limit ? first + COPY_PORTION : copy_limit;
-        for (unsigned i = first; i < end; ++i) copy_page(image + tick_list[i] * PAGE, live_page(tick_list[i]));
+        for (unsigned i = first; i < end; ++i) {
+            const unsigned page = copy_list[i] & (CHECK - 1u);
+            uint8_t *const to = image + page * PAGE;
+            const uint8_t *const from = live_page(page);
+            if (copy_list[i] & CHECK) {
+                if (same_page(from, to)) continue;
+                copy_differs[i] = 1;
+            }
+            copy_page(to, from);
+        }
         atomic_fetch_add_explicit(&copy_done, end - first, memory_order_release);
     }
 }
@@ -424,10 +589,83 @@ void frame_image_help_handoff(void)
     copy_portions();
 }
 
+static void trace_handoff(void)
+{
+    ++trace_pictures;
+    for (unsigned i = 0; i < tick_count; ++i) {
+        const unsigned page = tick_list[i];
+        uintptr_t *const entry = &race_native_worker_page[page_address(page) >> 12];
+        // The picture before this one.
+        const uint8_t state = trace_state[page];
+        if (state & TRACE_TRAPPED) *entry &= ~(uintptr_t)1;
+        trace_read += !!(state & TRACE_READ);
+        trace_reads[page] += !!(state & TRACE_READ);
+        trace_needed += (state & (TRACE_READ | TRACE_CHANGED)) == (TRACE_READ | TRACE_CHANGED);
+        trace_state[page] = 0;
+        if (!(*entry & 1)) {
+            *entry |= 1;
+            trace_state[page] = TRACE_TRAPPED;
+        }
+        const uint32_t *const live = (const uint32_t *)live_page(page), *const copy = (const uint32_t *)(image + page * PAGE);
+        if (same_page(live, copy)) continue;
+        trace_state[page] |= TRACE_CHANGED;
+        ++trace_page[page];
+        ++trace_changed;
+        for (unsigned word = 0; word < PAGE / 4; ++word) trace_words[page] += live[word] != copy[word];
+    }
+}
+
+static void trace_report(void)
+{
+    if (!trace_pictures) return;
+    unsigned always = 0, often = 0, rare = 0, never = 0;
+    for (unsigned i = 0; i < tick_count; ++i) {
+        const uint32_t share = trace_page[tick_list[i]] * 100u / trace_pictures;
+        if (share >= 95) ++always;
+        else if (share >= 25) ++often;
+        else if (share) ++rare;
+        else ++never;
+    }
+    fprintf(log_file, "frame_image_trace pictures=%" PRIu32 " listed=%u changed=%.1f read=%.1f needed=%.1f always=%u often=%u rare=%u never=%u\n",
+        trace_pictures, tick_count, (double)trace_changed / trace_pictures, (double)trace_read / trace_pictures,
+        (double)trace_needed / trace_pictures, always, often, rare, never);
+    for (unsigned i = 0; i < tick_count; ++i)
+        fprintf(log_file, "frame_image_trace_page page=%05" PRIx32 " changed=%" PRIu32 " words=%.1f read=%" PRIu32 "\n",
+            page_address(tick_list[i]) >> 12, trace_page[tick_list[i]],
+            trace_page[tick_list[i]] ? (double)trace_words[tick_list[i]] / trace_page[tick_list[i]] : 0.0, trace_reads[tick_list[i]]);
+}
+
+// The page changed although nobody noted it: from now on it is copied in every picture.
+static void note_unnoted_writer(unsigned page, char kind)
+{
+    if (always_flag[page]) return;
+    always_flag[page] = 1;
+    if (totals.unnoted++ < 64)
+        fprintf(log_file, "frame_image_unnoted page=%05" PRIx32 " kind=%c handoff=%" PRIu64 "\n", page_address(page) >> 12, kind, totals.handoffs);
+}
+
 // Before the other cores are called.
 void frame_image_open_handoff(void)
 {
-    copy_limit = tick_count;
+    if (trace_on) trace_handoff();
+    equal_picture_end(&equal_tick, dirty_flag, 1);
+    unsigned count = 0, clean = 0;
+    for (unsigned i = 0; i < tick_count; ++i) {
+        if (clean_tick_page(tick_list[i])) ++clean;
+        else copy_list[count++] = tick_list[i];
+    }
+    totals.copied += count;
+    // Some of the clean ones are compared, in the first pictures after an enter all of them.
+    const unsigned checks = learn_frames || clean < CHECK_PAGES ? clean : CHECK_PAGES;
+    for (unsigned done = 0, steps = 0; done < checks && steps < tick_count; ++steps) {
+        check_at = (check_at + 1) % tick_count;
+        if (!clean_tick_page(tick_list[check_at])) continue;
+        copy_differs[count] = 0;
+        copy_list[count++] = (uint16_t)(tick_list[check_at] | CHECK);
+        ++done;
+    }
+    totals.checked += checks;
+    copy_limit = count;
     atomic_store_explicit(&copy_done, 0, memory_order_relaxed);
     atomic_store_explicit(&copy_next, 0, memory_order_release);
 }
@@ -438,10 +676,19 @@ bool frame_image_handoff(void)
     copy_portions();
     while (atomic_load_explicit(&copy_done, memory_order_acquire) < copy_limit) sceKernelDelayThread(10);
     atomic_store_explicit(&copy_next, COPY_CLOSED, memory_order_release);
+    for (unsigned i = copy_limit; i-- > 0 && copy_list[i] & CHECK;)
+        if (copy_differs[i]) note_unnoted_writer(copy_list[i] & (CHECK - 1u), 'c');
+    if (!copy_all) {
+        for (unsigned i = 0; i < tick_count; ++i) {
+            const unsigned page = tick_list[i];
+            dirty_flag[page] = 0;
+            if (!always_flag[page]) race_native_write_page[page_address(page) >> 12] = 1;
+        }
+    }
     for (unsigned i = 0; i < once_count; ++i) {
         const unsigned page = once_list[i];
         copy_page(image + page * PAGE, live_page(page));
-        tick_flag[page] = 0;
+        tick_flag[page] = dirty_flag[page] = 0;
         race_native_write_page[page_address(page) >> 12] = 1;
     }
     ++totals.handoffs;
@@ -496,6 +743,7 @@ void frame_image_scene_begin(void)
 {
     const uint64_t began = sceKernelGetSystemTimeWide();
     written_count = 0;
+    equal_picture_end(&equal_scene, scene_flag, WRITTEN);
     for (unsigned i = 0; i < scene_count; ++i) {
         base_taken[i] = false;
         if (held[i]) continue;
@@ -706,7 +954,9 @@ bool frame_image_join(void)
         // Both wrote the word: the tick is newer. A page nobody noted on this side has a writer the notes miss.
         ++totals.conflicts;
         recent_conflicts[recent_conflict_count++ % RECENT_CONFLICTS] = change->address;
-        note_tick_page((unsigned)frame_image_page(change->address));
+        const unsigned page = (unsigned)frame_image_page(change->address);
+        if (!dirty_flag[page]) note_unnoted_writer(page, 'j');
+        note_tick_page(page);
     }
     totals.changes += change_count;
     if (change_count > totals.most_changes) totals.most_changes = change_count;
@@ -716,6 +966,7 @@ bool frame_image_join(void)
     for (unsigned i = 0; i < found_count; ++i) {
         ++totals.missed;
         if (missed_count < MAX_FOUND) missed_log[missed_count++] = found[i];
+        note_unnoted_writer(found[i].page, 'm');
         note_tick_page(found[i].page);
     }
     found_count = 0;
@@ -747,11 +998,16 @@ void frame_image_report(void)
     fprintf(log_file, "frame_image_summary enters=%" PRIu64 " handoffs=%" PRIu64 " joins=%" PRIu64 " tick_pages=%" PRIu64 " most=%u"
         " once_pages=%" PRIu64 " scene_pages=%" PRIu64 " most=%u changes=%" PRIu64 " most=%u conflicts=%" PRIu64 " missed=%" PRIu64
         " handoff_us=%" PRIu64 " join_us=%" PRIu64 " enter_us=%" PRIu64 " written=%" PRIu64 " begin_us=%" PRIu64 " end_us=%" PRIu64
-        " scene_overflow=%u\n",
+        " scene_overflow=%u copied=%" PRIu64 " checked=%" PRIu64 " unnoted=%" PRIu64 "\n",
         totals.enters, totals.handoffs, totals.joins, totals.tick_pages / n, totals.most_tick, totals.once_pages,
         totals.scene_pages / j, totals.most_scene, totals.changes / j, totals.most_changes, totals.conflicts, totals.missed,
         totals.handoff_us / n, totals.join_us / j, totals.enters ? totals.enter_us / totals.enters : 0, totals.written / j, totals.begin_us / j,
-        totals.end_us / j, scene_overflow);
+        totals.end_us / j, scene_overflow, totals.copied / n, totals.checked / n, totals.unnoted);
+    // Per picture: equal writes, pages they left closed (copies saved, pages of CPU2 saved), pages that opened all the same.
+    fprintf(log_file, "frame_image_equal tick_writes=%.1f tick_kept=%.1f tick_opened=%.1f"
+        " scene_writes=%.1f scene_kept=%.1f scene_opened=%.1f\n",
+        (double)equal_tick.skipped / n, (double)equal_tick.kept / n, (double)equal_tick.opened / n, (double)equal_scene.skipped / j,
+        (double)equal_scene.kept / j, (double)equal_scene.opened / j);
     fputs("frame_image_missed", log_file);
     for (unsigned i = 0; i < missed_count; ++i)
         fprintf(log_file, " %08" PRIx32 "%c", page_address(missed_log[i].page) + missed_log[i].offset, missed_log[i].kind);
@@ -761,6 +1017,7 @@ void frame_image_report(void)
             fprintf(log_file, "frame_image_page page=%05" PRIx32 " tick=%u held=%u noted=%u changed=%u address=%08" PRIx32
                 " place=%08" PRIx32 "\n", page_address(scene_list[i]) >> 12, tick_flag[scene_list[i]], held[i],
                 page_use[i].noted, page_use[i].changed, page_use[i].address, page_use[i].place);
+    trace_report();
     fputs("frame_image_tick_pages", log_file);
     for (unsigned i = 0; i < tick_count; ++i) fprintf(log_file, " %05" PRIx32, page_address(tick_list[i]) >> 12);
     fputs("\nframe_image_scene_pages", log_file);
