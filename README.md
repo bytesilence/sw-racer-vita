@@ -4,7 +4,7 @@ An unofficial PS Vita port of the Windows version of *Star Wars Episode I: Racer
 your own copy, in full widescreen (960 × 544), with the full draw distance of the PC version and 30 fps as the target
 in races.
 
-> **Beta (0.9.0-beta.2).** The game is playable from start to finish in single player. Some screens are still slow and a
+> **Beta (0.9.0-beta.3).** The game is playable from start to finish in single player. Some screens are still slow and a
 > few graphics bugs are known. Bug reports are welcome.
 
 > **Made with AI.** The code, the tools and this README were written with AI coding assistants: first OpenAI Codex,
@@ -14,14 +14,19 @@ in races.
 **No game files and no ready-made VPK are included.** One command builds the VPK from your own copy of the game (GOG
 version).
 
-[What's new](#whats-new-in-090-beta2) · [Requirements](#requirements) · [Building](#building-the-vpk) ·
+[What's new](#whats-new-in-090-beta3) · [Requirements](#requirements) · [Building](#building-the-vpk) ·
 [Installation](#installation-on-the-vita) · [Updating](#updating) · [Controls](#controls) ·
 [Known issues](#known-issues) · [Milestones](#milestones) · [Reporting bugs](#reporting-bugs) ·
 [How it works](#how-it-works) · [License](#license)
 
-## What's new in 0.9.0-beta.2
+## What's new in 0.9.0-beta.3
 
-| Measured on a PS Vita 1000 at 500 MHz | beta.1 | beta.2 |
+**beta.3 fixes a crash at the start of a race.** It was rare and depended on chance at the start of the game, so a restart
+usually helped. beta.1 and beta.2 have it too, please update.
+
+New since beta.1:
+
+| Measured on a PS Vita 1000 at 500 MHz | beta.1 | beta.2 and later |
 |---|---|---|
 | Loading, until the main menu | 16 s | 3 s |
 | Loading a track (Sunken City, first time) | 13 s | 4 s |

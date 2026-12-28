@@ -234,10 +234,17 @@ static uint8_t *load_gog_pe(FILE *exe, FILE *log)
         if (checksum != UINT32_C(0xf7eb1244)) {
             fputs("error=unsupported_gog_build\n", log);
         } else {
-            image = calloc(1, IMAGE_SIZE);
+            // Page aligned: the page copies for CPU2 (frame_image.c) need it. calloc only promises 8 bytes, and a session in which it gave
+            // no more crashed at the first race (0.9.0-beta.2, Mon Gazza Speedway).
+            image = memalign(PAGE_SIZE, IMAGE_SIZE);
             if (image == NULL) {
                 fputs("error=image_allocation\n", log);
-            } else if (!map_gog_pe(file, image)) {
+                free(file);
+                return NULL;
+            }
+            memset(image, 0, IMAGE_SIZE);
+            fprintf(log, "guest_image=%08" PRIxPTR "\n", (uintptr_t)image);
+            if (!map_gog_pe(file, image)) {
                 fputs("error=invalid_pe_layout\n", log);
                 free(image);
                 image = NULL;

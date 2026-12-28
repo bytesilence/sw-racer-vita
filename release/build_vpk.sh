@@ -30,8 +30,8 @@ python=${PYTHON:-python3}
 
 # What this release is built from. Change nothing here unless you know why: the branch profiles in release/profile only
 # match the code these exact versions generate. The VitaSDK image is pinned in release/tools.sh.
-release_name=0.9.0-beta.2
-package_version=00.91
+release_name=0.9.0-beta.3
+package_version=00.92
 pcrecomp_url=https://github.com/sp00nznet/pcrecomp.git
 pcrecomp_commit=a67767bed6ee1085fc6614f34c80ebfc25908f72
 swre_url=https://github.com/tim-tim707/SW_RACER_RE.git

@@ -120,7 +120,8 @@ static uint8_t *live_page(unsigned page)
 }
 
 // ---- page copies -------------------------------------------------------------
-// Pages and bases are 4 KB aligned. Which way is fastest depends on the memory, so the start measures them once.
+// Pages and bases are 4 KB aligned, the pages of the game as well since 0.9.0-beta.3 (gog_start.c load_gog_pe). Which way is fastest
+// depends on the memory, so the start measures them once.
 static void copy_libc(void *to, const void *from) { memcpy(to, from, PAGE); }
 static void copy_clib(void *to, const void *from) { sceClibMemcpy(to, from, PAGE); }
 
@@ -130,6 +131,10 @@ static void name(void *to, const void *from) \
     const uint8_t *in = from; \
     uint8_t *out = to; \
     unsigned left = PAGE / 64; \
+    if (__builtin_expect(((uintptr_t)from | (uintptr_t)to) & 15, 0)) {  /* the hint :128 faults on any other address */ \
+        memcpy(to, from, PAGE); \
+        return; \
+    } \
     __asm__ volatile("1:\n" \
         "pld [%0, #" #distance "]\n" \
         "pld [%0, #" #distance " + 32]\n" \
