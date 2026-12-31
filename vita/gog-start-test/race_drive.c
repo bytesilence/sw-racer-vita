@@ -3,6 +3,7 @@
 #include "race_drive.h"
 #if VITA_GOG_RACE_PLAY
 #include "fast_memory.h"
+#include "font_pages.h"
 #endif
 #include "stat_clock.h"
 #if VITA_GOG_RACE_PLAY
@@ -45,6 +46,7 @@
 #include "race_report.h"
 #include "input_latency.h"
 #include "static_track.h"
+#include "stuck_pilot.h"
 #if VITA_GOG_WORLD_CULL
 #include "world_cull.h"
 #include "world_renderer.h"
@@ -176,6 +178,7 @@ static float steering_before, steering_applied;
 static bool capture_graphics, capture_steering, coarse_track_capture;
 static BoontaWorldMode boonta_world;
 static bool boonta_region_sampled;
+static unsigned region_sampled_from, region_sampled_to = UINT32_MAX;  // race pictures
 // Point 10 (08.90): marker menu-sampled samples the dispatcher regions in the menu screens before the first race.
 static bool menu_sampled, menu_sampling_finished;
 // 09.02: marker menu-outside splits the time outside the port regions (with menu-sampled; see race_tick.c).
@@ -186,6 +189,7 @@ static int32_t menu_sample_screen = -1;
 // postrace_fast is the default since 08.92 (user decision 8 December 2026, point 18); marker postrace-off restores the
 // old scene after the finish.
 static bool countdown_fill_off, countdown_capture, prestart_fast = true, postrace_fast = true;
+static bool postrace_ending_off;  // 11.65 marker postrace-ending-off, see postrace_ending
 static bool prestart_no_wait;  // 09.39 marker prestart-no-wait: fast start without waiting for the native path checks
 // 09.47 (point 20): the native world renderer (track and pods) also runs at „Voll“, without a Vita view limit (the game's
 // own culling decides, as on the reference path). Until 09.45 it was only enabled with a limited view distance, so at
@@ -198,6 +202,14 @@ static bool scene_diff;
 static bool pod_close_photos;
 static bool preview_photos;
 static bool preview_racers;
+// Punkt 88 (markers lose-pictures, content: from and to in the first lap in hundredths of a percent; autopilot-side-line).
+static unsigned lose_from, lose_to, lose_count;
+static bool autopilot_side_line;
+// Punkt 93, marker autopilot-route, content: pairs of a fork and the point the autopilot goes on to ("61 62 62 63": the left ice cave on
+// Beedo's Wild Ride). Elsewhere it tosses its coin as before.
+static struct { int32_t fork, next; } autopilot_route[24];
+static unsigned autopilot_forks;
+static int wanted_racer = -1;  // marker race-racer, content: place in the vehicle selection from 0 on (Punkt 90)
 // 11.43: at a race transition the emulator keeps its translated code (race_tick.c). Marker jit-flush-race: emptied, as until 11.42.
 static bool keep_jit = true;
 static bool first_menu = true;  // marker first-menu-emulated: false
@@ -750,7 +762,7 @@ static int32_t race_loading_screen;
 
 enum {
     HANGAR_SPLASH = 1, HANGAR_MAIN_MENU = 3, HANGAR_RESULTS = 5, HANGAR_SELECT_VEHICLE = 9,
-    HANGAR_SELECT_PLANET = 12, HANGAR_SELECT_TRACK = 13,
+    HANGAR_SELECT_PLANET = 12, HANGAR_SELECT_TRACK = 13, HANGAR_AWARD = 16,
 };
 
 bool race_drive_menu_renderer(void)
@@ -921,6 +933,11 @@ bool race_drive_boonta_tick_sampled(void)
 bool race_drive_region_sampled(void)
 {
     return boonta_region_sampled;
+}
+
+bool race_drive_region_sampled_at(unsigned picture)
+{
+    return picture >= region_sampled_from && picture < region_sampled_to;
 }
 
 bool race_drive_menu_sampled(void)
@@ -1292,23 +1309,64 @@ static uint32_t postrace_judge(uc_engine *uc)
     return 0;
 }
 
+// 11.65 (Punkt 72): the player's OK behind the times puts the judge into state 6 (swrObjJdge_Clear 0x45d0b0). The course goes on being
+// drawn for half a second, then swrObjJdge_TeardownRace (0x45dd80) releases it and puts the judge to sleep (bit 0x10 of its byte 7)
+// until the next race. State 6 has bit 4 as well, so until 11.64 the port took these pictures for a menu: its menu models drew them
+// without the course (user: only ground and sky were left). Marker postrace-ending-off: as until 11.64.
+typedef enum { POSTRACE_NONE, POSTRACE_TIMES, POSTRACE_ENDING } PostraceScene;
+
+#if VITA_GOG_WORLD_CULL
+static bool postrace_ending(uc_engine *uc, uint32_t judge, uint32_t flags)
+{
+    enum { JUDGE_STATE = 0xf, JUDGE_CLEARED = 6, JUDGE_SLEEP = 7, JUDGE_ASLEEP = 0x10 };
+    uint8_t sleep;
+    return !postrace_ending_off && (flags & JUDGE_STATE) == JUDGE_CLEARED
+        && uc_mem_read(uc, judge + JUDGE_SLEEP, &sleep, sizeof(sleep)) == UC_ERR_OK && !(sleep & JUDGE_ASLEEP);
+}
+#endif
+
 // The menu before the next race has the number of the race screen. Until 10.26 the port took it for the finished course: the menu
 // ran without the fast menu paths, and the bridge limit of a race picture ended the game on the way to "Buy Parts" (user, 10.24).
 // The judge keeps flag 4 from the teardown of its race to the next start.
-static bool postrace_course(uc_engine *uc, int32_t screen)
+static PostraceScene postrace_scene(uc_engine *uc, int32_t screen)
 {
 #if VITA_GOG_WORLD_CULL
     enum { JUDGE_FLAGS = 8, JUDGE_IDLE = 4 };
     if (loading_race || race_load_count < 2 || race_screen_load != race_load_count
-        || catalog_course_generation != race_load_count || screen != race_screen) return false;
+        || catalog_course_generation != race_load_count || screen != race_screen) return POSTRACE_NONE;
     const uint32_t judge = postrace_judge(uc);
     uint32_t flags;
-    return judge && uc_mem_read(uc, judge + JUDGE_FLAGS, &flags, sizeof(flags)) == UC_ERR_OK && !(flags & JUDGE_IDLE);
+    if (!judge || uc_mem_read(uc, judge + JUDGE_FLAGS, &flags, sizeof(flags)) != UC_ERR_OK) return POSTRACE_NONE;
+    if (!(flags & JUDGE_IDLE)) return POSTRACE_TIMES;
+    return postrace_ending(uc, judge, flags) ? POSTRACE_ENDING : POSTRACE_NONE;
 #else
     (void)uc;
     (void)screen;
-    return false;
+    return POSTRACE_NONE;
 #endif
+}
+
+static void note_postrace_ending(bool ending)
+{
+    static unsigned load, pictures;
+    if (ending) {
+        load = race_load_count;
+        ++pictures;
+    } else if (pictures) {
+        fprintf(report, "postrace_ending load=%u pictures=%u\n", load, pictures);
+        pictures = 0;
+    }
+}
+
+// From the first picture of a course (camera flight, countdown) to its start signal.
+static bool course_before_start(void)
+{
+    return loading_race && race_load_count >= 2 && race_view_load == race_load_count;
+}
+
+bool race_drive_outside_race(uc_engine *uc)
+{
+    return course_before_start() || postrace_scene(uc, race_drive_menu_screen(uc)) == POSTRACE_TIMES;
 }
 
 // The game never clears the color target. Before the start the race camera
@@ -1317,9 +1375,8 @@ static bool postrace_course(uc_engine *uc, int32_t screen)
 // The same holds behind the times after the finish (09.91: snow and rocks smeared over the hidden sky of Ando).
 static bool race_camera_frame(uc_engine *uc)
 {
-    if (racing_pod(uc, NULL) || postrace_course(uc, race_drive_menu_screen(uc))) return true;
-    const bool course_shown = loading_race && race_load_count >= 2 && race_view_load == race_load_count;
-    if (countdown_fill_off || (!countdown_frame() && !course_shown)) return false;
+    if (racing_pod(uc, NULL) || postrace_scene(uc, race_drive_menu_screen(uc)) != POSTRACE_NONE) return true;
+    if (countdown_fill_off || (!countdown_frame() && !course_before_start())) return false;
     ++countdown_fills;
     return true;
 }
@@ -1398,6 +1455,11 @@ unsigned race_drive_prestart_pictures(void)
 unsigned race_drive_race_progress(void)
 {
     return track_sample.number ? track_sample.progress_bp : 0;
+}
+
+int race_drive_race_lap(void)
+{
+    return track_sample.number ? track_sample.last_lap : 0;
 }
 
 unsigned race_drive_tick_cost_lap_window(void)
@@ -1595,6 +1657,21 @@ static void report_race_progress(uc_engine *uc, uint32_t pod, uint32_t score)
 #if VITA_GOG_RACE_PLAY
     if (race_report_track(track_sample.number, lap + 1, progress_bp, segment.node, segment_bp, now, interval))
         return;
+    if (!gog_diagnostics) {
+        // 11.87: one line in 64 pictures, with the longest picture since the line before and how many took more than 40 ms.
+        enum { SAMPLE_PICTURES = 64, SLOW_US = 40000 };
+        static uint64_t longest;
+        static unsigned slow;
+        if (track_sample.number == 1) longest = slow = 0;
+        if (interval > longest) longest = interval;
+        slow += interval > SLOW_US;
+        if (track_sample.number % SAMPLE_PICTURES) return;
+        fprintf(report, "race_track_sample=%" PRIu32 " lap=%" PRId32 " progress_bp=%u node=%" PRId32 " segment_bp=%u at_us=%" PRIu64
+            " frame_us=%" PRIu64 " longest_us=%" PRIu64 " slow=%u\n", track_sample.number, lap + 1, progress_bp, segment.node, segment_bp,
+            now, interval, longest, slow);
+        longest = slow = 0;
+        return;
+    }
 #endif
     fprintf(report, "race_track_sample=%" PRIu32 " lap=%" PRId32 " progress_bp=%u node=%" PRId32
         " segment_bp=%u at_us=%" PRIu64 " frame_us=%" PRIu64 "\n",
@@ -1896,6 +1973,135 @@ static void report_main_menu_focus(uc_engine *uc, int32_t screen)
     fprintf(report, "menu_focus=%08" PRIx32 " screen=1 x=%" PRId32 " y=%" PRId32
         " right=%" PRId32 " bottom=%" PRId32 " source=%s at_us=%" PRIu64 "\n", focus, bounds[0], bounds[1], bounds[2],
         bounds[3], mouse ? "mouse" : "keyboard", sceKernelGetSystemTimeWide());
+}
+
+// 11.57 (wish of the user): the version, small, at the bottom left of the main menu. It is one entry in the text list the game draws and
+// empties with every picture (450100, filled by 4503e0; the captions of the menu's buttons go the same way). Written after the flip, when
+// the list is empty, as plain data: no call into the game. The page comes first in the next picture (415400), its entries follow this one.
+// Only with the main menu on top, not on its other pages; anything unexpected: no line. Marker version-line holding 1 to 5: the look,
+// version-line-off: none. Tests only, marker version-line-text: another text for one start, for example the name of the next release.
+#if VITA_GOG_RELEASE
+#define VERSION_LINE_TEXT VITA_GOG_RELEASE_NAME
+#else
+#define VERSION_LINE_TEXT VITA_GOG_BUILD_VERSION
+#endif
+enum { VERSION_LOOKS = 5 };
+static unsigned version_line = 4;  // 11.58, the user's choice of 28 December: small and white
+static char version_text[40] = VERSION_LINE_TEXT;
+_Static_assert(sizeof(VERSION_LINE_TEXT) <= sizeof(version_text), "the version line is short");
+
+#if !VITA_GOG_RELEASE
+static const char *read_version_text(void)
+{
+    static const char path[] = "ux0:/data/SW_RACER/version-line-text.txt";
+    FILE *request = fopen(path, "rb");
+    if (!request) return "none";
+    char line[sizeof(version_text) + 2] = "";
+    const size_t bytes = fread(line, 1, sizeof(line) - 1, request);
+    fclose(request);
+    const size_t length = strcspn(line, "\r\n");
+    bool valid = length && length < sizeof(version_text) && strlen(line) == bytes;
+    for (size_t i = 0; i < length; ++i) valid = valid && line[i] >= ' ' && line[i] < '~';  // ~ starts a code of the game's texts
+    if (sceIoRemove(path) < 0) return "stays";
+    if (!valid) return "invalid";
+    memcpy(version_text, line, length);
+    version_text[length] = 0;
+    return "read";
+}
+#endif
+
+static void configure_version_line(FILE *log)
+{
+    static const char path[] = "ux0:/data/SW_RACER/version-line.txt";
+    const char *marker = "none", *text_marker = "none";
+#if !VITA_GOG_RELEASE
+    text_marker = read_version_text();
+#endif
+    FILE *request = fopen(path, "rb");
+    if (request) {
+        const int look = fgetc(request) - '0', end = fgetc(request);
+        fclose(request);
+        const bool valid = look >= 1 && look <= VERSION_LOOKS && (end == '\n' || end == '\r' || end == EOF);
+        if (valid) version_line = (unsigned)look;
+        marker = sceIoRemove(path) < 0 ? "stays" : valid ? "read" : "invalid";
+    }
+    if (sceIoRemove("ux0:/data/SW_RACER/version-line-off.txt") >= 0) version_line = 0;
+    fprintf(log, "version_line=%u marker=%s text=%s text_marker=%s\n", version_line, marker, version_text, text_marker);
+}
+
+// 11.70 (Punkt 66, the user's decision of 28 December): the award ceremony (screen 16, 33 s) can be skipped like the other scenes
+// between the menus. The original has the way for it: a new press of confirm or cancel sets the time left to 0, and the next picture
+// ends the scene as it ends by itself (43d497). Only it asks for a player whose name begins with DBG. The port sets the same 0 after
+// the picture with the press. The game sets both flags for new presses only, so a button held since the race does nothing; and not
+// before the ceremony is in view, so a press from the loading time does not end it unseen. Marker award-skip-off: as the original.
+static bool award_skip_off;
+
+static void skip_award_ceremony(uc_engine *uc, int32_t screen)
+{
+    enum { PRESSED = 0x4d6b44, TIME_LEFT = 0x50c0d8, FADE = 0x50c944, IN_VIEW = 0 };  // PRESSED: cancel, then confirm
+    if (award_skip_off || screen != HANGAR_AWARD) return;
+    uint32_t pressed[2];
+    int32_t fade;
+    float left;
+    if (uc_mem_read(uc, PRESSED, pressed, sizeof(pressed)) != UC_ERR_OK || !(pressed[0] | pressed[1])
+        || uc_mem_read(uc, FADE, &fade, sizeof(fade)) != UC_ERR_OK || fade != IN_VIEW
+        || uc_mem_read(uc, TIME_LEFT, &left, sizeof(left)) != UC_ERR_OK || !(left > 0.0f)) return;
+    const float over = 0.0f;
+    const bool set = uc_mem_write(uc, TIME_LEFT, &over, sizeof(over)) == UC_ERR_OK;
+    fprintf(report, "award_ceremony=%s button=%s seconds_left=%.1f\n", set ? "skipped" : "write_failed", pressed[1] ? "confirm" : "cancel",
+        (double)left);
+}
+
+static void draw_version_line(uc_engine *uc, int32_t screen, bool driving)
+{
+    enum { PAGE_STACK = 0x4d8110, PAGE_DEPTH = 0x4d87a4, PAGE_LIMIT = 20, PAGE_ID = 0x1c, MAIN_MENU_PAGE = 0xb,
+        MODAL_DIALOG = 0x4d87b0, OPEN_DIALOG = 0x4d87b4,
+        ENTRY_COUNT = 0x50c750, ENTRY_TEXT = 0xe2c380, ENTRY_XY = 0xe34860, ENTRY_COLOR = 0xe2b480, ENTRY_CLIP = 0xe2be80,
+        CODES = 5, ENTRY_BYTES = CODES + sizeof(version_text) };
+    // ~f4: the smallest font with letters, ~f0 the next one; ~F: the same at half the size, placed in 640 x 480 instead of 320 x 240
+    // (42ecd6, 42dc12; ~F4 is what the menu's copyright line uses); ~s: with a shadow. All end on the same line.
+    static const struct {
+        char codes[CODES + 1];
+        int16_t xy[2];
+        uint8_t color[4];
+    } looks[VERSION_LOOKS] = {
+        {"~f4~s", {5, 222}, {255, 255, 255, 176}},
+        {"~f4~s", {5, 222}, {50, 255, 255, 255}},  // the colour of the menu's captions
+        {"~f0~s", {5, 222}, {255, 255, 255, 176}},
+        {"~F0~s", {10, 447}, {255, 255, 255, 176}},
+        {"~F4~s", {10, 449}, {255, 255, 255, 176}},
+    };
+    _Static_assert(ENTRY_BYTES <= 128, "an entry of the game's text list holds 128 bytes");
+    static bool drawn, refused;
+    if (!version_line || driving || screen != HANGAR_SPLASH || !*version_text) return;
+    uint32_t depth, page, id, modal, dialog, entries;
+    if (uc_mem_read(uc, PAGE_DEPTH, &depth, sizeof(depth)) != UC_ERR_OK || depth > PAGE_LIMIT
+        || uc_mem_read(uc, PAGE_STACK + depth * sizeof(page), &page, sizeof(page)) != UC_ERR_OK || !page
+        || uc_mem_read(uc, page + PAGE_ID, &id, sizeof(id)) != UC_ERR_OK || id != MAIN_MENU_PAGE
+        || uc_mem_read(uc, MODAL_DIALOG, &modal, sizeof(modal)) != UC_ERR_OK || modal
+        || uc_mem_read(uc, OPEN_DIALOG, &dialog, sizeof(dialog)) != UC_ERR_OK || dialog
+        || uc_mem_read(uc, ENTRY_COUNT, &entries, sizeof(entries)) != UC_ERR_OK) return;
+    if (entries) {
+        if (!refused) fprintf(report, "version_line_refused entries=%" PRIu32 "\n", entries);
+        refused = true;
+        return;
+    }
+    char *const text = race_tick_mapped_write(ENTRY_TEXT, ENTRY_BYTES);
+    void *const position = race_tick_mapped_write(ENTRY_XY, sizeof(looks[0].xy));
+    void *const color = race_tick_mapped_write(ENTRY_COLOR, sizeof(looks[0].color));
+    uint32_t *const clip = race_tick_mapped_write(ENTRY_CLIP, sizeof(*clip));
+    uint32_t *const count = race_tick_mapped_write(ENTRY_COUNT, sizeof(*count));
+    if (!text || !position || !color || !clip || !count) return;
+    memcpy(text, looks[version_line - 1].codes, CODES);
+    memcpy(text + CODES, version_text, sizeof(version_text));
+    if (looks[version_line - 1].codes[2] == '0' && font_pages_dash())  // 11.62: the hyphen of this font looks like a dot
+        for (char *c = text + CODES; *c; ++c) if (*c == '-') *c = FONT_PAGES_DASH;
+    memcpy(position, looks[version_line - 1].xy, sizeof(looks[0].xy));
+    memcpy(color, looks[version_line - 1].color, sizeof(looks[0].color));
+    *clip = 0;
+    *count = 1;
+    if (!drawn) fprintf(report, "version_line_drawn look=%u at_us=%" PRIu64 "\n", version_line, sceKernelGetSystemTimeWide());
+    drawn = true;
 }
 
 static void report_visible_input_state(uc_engine *uc, int32_t screen, bool driving)
@@ -3026,6 +3232,12 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
     load_tick = sceIoRemove("ux0:/data/SW_RACER/load-tick-emulated.txt") < 0;
     fprintf(log, "load_islands=%u load_models=%u load_tga=%u load_scene=%u load_free=%u load_settings=%u load_tick=%u\n", load_islands,
         load_models, load_tga, load_scene, load_free, load_settings, load_tick);
+#if VITA_GOG_NATIVE
+    // 11.59: the base colours of the meshes in the pass of a load (native_runtime.h nx_base_colors); marker base-colors-late: as until
+    // 11.58 only when the game draws a mesh itself.
+    race_base_colors = sceIoRemove("ux0:/data/SW_RACER/base-colors-late.txt") < 0;
+    fprintf(log, "base_colors=%s\n", race_base_colors ? "load" : "late");
+#endif
     menu_dpad_cursor = sceIoRemove("ux0:/data/SW_RACER/menu-dpad-cursor.txt") >= 0;
     fprintf(log, "menu_dpad_cursor=%u\n", menu_dpad_cursor);
     // Punkt 12 (10.40): Renn-HUD über die ganze Breite (wide_view.c), auch im normalen Spiel. Marker hud-wide-off: HUD im
@@ -3038,6 +3250,17 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
     fprintf(log, "outside_race_pods=%u prestart_parallel=%u\n", outside_race_pods, prestart_parallel);
     // 11.35: the sampler markers also in the normal game (menu checks with data-from-ux0 such as fahrzeug-pruefung.sh). Until 11.34
     // they were read only in test runs, so a menu run left menu-sampled.txt on the Vita and the next test run sampled its menus.
+    // 12.17: two numbers in region-sampled.txt limit the samples to these race pictures ("110 300").
+    FILE *const sampled_file = fopen("ux0:/data/SW_RACER/region-sampled.txt", "r");
+    if (sampled_file) {
+        unsigned first, last;
+        if (fscanf(sampled_file, "%u %u", &first, &last) == 2 && first < last) {
+            region_sampled_from = first;
+            region_sampled_to = last;
+            fprintf(log, "region_sampled_window=%u-%u\n", first, last);
+        }
+        fclose(sampled_file);
+    }
     boonta_region_sampled = sceIoRemove("ux0:/data/SW_RACER/region-sampled.txt") >= 0;
     menu_sampled = sceIoRemove("ux0:/data/SW_RACER/menu-sampled.txt") >= 0;
     if (menu_sampled) fputs("menu_sampled=enabled\n", log);
@@ -3049,6 +3272,14 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
         menu_sampled = true;
         fprintf(log, "load_sampled=%s\n", menu_outside ? "enabled" : "needs_menu_outside");
     }
+    // The scenes between menus and races, also in the normal game: until 11.76 only test runs with saves of their own read these.
+    sceIoRemove("ux0:/data/SW_RACER/postrace-fast.txt");
+    if (sceIoRemove("ux0:/data/SW_RACER/postrace-off.txt") >= 0) postrace_fast = false;
+    postrace_ending_off = sceIoRemove("ux0:/data/SW_RACER/postrace-ending-off.txt") >= 0;
+    award_skip_off = sceIoRemove("ux0:/data/SW_RACER/award-skip-off.txt") >= 0;
+    first_menu = sceIoRemove("ux0:/data/SW_RACER/first-menu-emulated.txt") < 0;
+    fprintf(log, "award_skip=%s postrace_fast=%u postrace_ending=%u first_menu=%u\n", award_skip_off ? "off" : "on", postrace_fast,
+        !postrace_ending_off, first_menu);
     if (gog_isolated_saves) {
         const bool world_reference = sceIoRemove("ux0:/data/SW_RACER/boonta-world-reference.txt") >= 0;
         const bool world_empty = sceIoRemove("ux0:/data/SW_RACER/boonta-world-empty.txt") >= 0;
@@ -3082,6 +3313,31 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
         pod_close_photos = sceIoRemove("ux0:/data/SW_RACER/pod-close-photos.txt") >= 0;
         preview_photos = sceIoRemove("ux0:/data/SW_RACER/preview-photos.txt") >= 0;
         preview_racers = sceIoRemove("ux0:/data/SW_RACER/preview-racers.txt") >= 0;
+        autopilot_side_line = sceIoRemove("ux0:/data/SW_RACER/autopilot-side-line.txt") >= 0;
+        FILE *route = fopen("ux0:/data/SW_RACER/autopilot-route.txt", "r");
+        if (route) {
+            while (autopilot_forks < sizeof(autopilot_route) / sizeof(*autopilot_route)
+                && fscanf(route, "%" SCNd32 " %" SCNd32, &autopilot_route[autopilot_forks].fork, &autopilot_route[autopilot_forks].next) == 2)
+                ++autopilot_forks;
+            fclose(route);
+            sceIoRemove("ux0:/data/SW_RACER/autopilot-route.txt");
+            fprintf(report, "autopilot_route=%u\n", autopilot_forks);
+        }
+        FILE *lose = fopen("ux0:/data/SW_RACER/lose-pictures.txt", "r");
+        if (lose) {
+            if (fscanf(lose, "%u %u", &lose_from, &lose_to) != 2) lose_to = 0;
+            fclose(lose);
+            sceIoRemove("ux0:/data/SW_RACER/lose-pictures.txt");
+        }
+        if (autopilot_side_line || lose_to)
+            fprintf(report, "autopilot_side_line=%u lose_pictures=%u..%u\n", autopilot_side_line, lose_from, lose_to);
+        FILE *racer = fopen("ux0:/data/SW_RACER/race-racer.txt", "r");
+        if (racer) {
+            if (fscanf(racer, "%d", &wanted_racer) != 1 || wanted_racer < 0 || wanted_racer > 22) wanted_racer = -1;
+            fclose(racer);
+            sceIoRemove("ux0:/data/SW_RACER/race-racer.txt");
+            fprintf(report, "race_racer=%d\n", wanted_racer);
+        }
 #if VITA_GOG_WORLD_CULL
         if (pod_close_photos) {
             world_renderer_watch_partial_near();
@@ -3093,11 +3349,8 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
         prestart_no_wait = sceIoRemove("ux0:/data/SW_RACER/prestart-no-wait.txt") >= 0;
         outside_race_old = sceIoRemove("ux0:/data/SW_RACER/outside-race-old.txt") >= 0;
         full_reference = sceIoRemove("ux0:/data/SW_RACER/world-full-reference.txt") >= 0;
-        sceIoRemove("ux0:/data/SW_RACER/postrace-fast.txt");
-        if (sceIoRemove("ux0:/data/SW_RACER/postrace-off.txt") >= 0) postrace_fast = false;
         sceIoRemove("ux0:/data/SW_RACER/postrace-noflush.txt");
         keep_jit = sceIoRemove("ux0:/data/SW_RACER/jit-flush-race.txt") < 0;
-        first_menu = sceIoRemove("ux0:/data/SW_RACER/first-menu-emulated.txt") < 0;
         fprintf(log, "keep_jit=%u first_menu=%u\n", keep_jit, first_menu);
         flicker_capture = sceIoRemove("ux0:/data/SW_RACER/flicker-capture.txt") >= 0;
         if (flicker_capture) fputs("flicker_capture=armed\n", log);
@@ -3133,7 +3386,8 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
         }
 #endif
         fprintf(log, "countdown_fill=%s capture=%u\n", countdown_fill_off ? "off" : "on", countdown_capture);
-        fprintf(log, "prestart_fast=%u postrace_fast=%u outside_race_native=%u\n", prestart_fast, postrace_fast, !outside_race_old);
+        fprintf(log, "prestart_fast=%u postrace_fast=%u outside_race_native=%u postrace_ending=%u\n", prestart_fast, postrace_fast,
+            !outside_race_old, !postrace_ending_off);
         const bool reference_tick = sceIoRemove("ux0:/data/SW_RACER/tick-reference.txt") >= 0;
         const bool native_tick = sceIoRemove("ux0:/data/SW_RACER/tick-native-connection.txt") >= 0;
         profile_initial_tick_checks = sceIoRemove("ux0:/data/SW_RACER/race-initial-checks.txt") >= 0;
@@ -3231,6 +3485,7 @@ bool race_drive_install(uc_engine *uc, Win32Input *live_input, FILE *log)
             wall_replay = sceIoRemove("ux0:/data/SW_RACER/boonta-sector-wall.txt") >= 0;
         }
     }
+    configure_version_line(log);
     // 11.32: marker opponent-lod-50, also in the normal game: full opponent models only up to 50 units as until 11.31.
     if (sceIoRemove("ux0:/data/SW_RACER/opponent-lod-50.txt") >= 0) pod_lod_threshold = 50;
     if (gog_headless_benchmark || gog_isolated_saves) {
@@ -3599,6 +3854,85 @@ static void preview_racer_probe(int32_t screen, bool race_active)
     input->menu_probe_buttons = buttons;
 }
 
+// 12.16 (Punkte 93, 95): the way at a fork is the selector of the cursor modulo the number of ways (0x44eb06), and the game draws lots for the
+// selector in its tick (0x46afdc), so a value written between two pictures does not last (12.10). On seven courses the original gives the way
+// itself while the lap progress lies in a range (0x4c7084: 1 to 4 the first way, 5 and 6 the second). The test drives use that: rule 4 or 6,
+// its range opened to the whole lap, for the next fork of the route. It holds for the opponents as well.
+static void choose_route(uc_engine *uc)
+{
+    enum { CURSOR = 0xac, SPLINE_POINTS = 0x0c, POINT_BYTES = 84, RULE = 0x004c7084, FIRST = 4, SECOND = 6,
+        FIRST_FROM = 0x004ad7d4, SECOND_FROM = 0x004ad7e4 };
+    static unsigned at;
+    static int32_t told = -1;
+    struct { uint32_t spline; float speed, t, length; int32_t node[4], end, start, selector, flags; } cursor;
+    const uint32_t pod = race_drive_autopilot_pod();
+    uint32_t points;
+    if (!pod || uc_mem_read(uc, pod + CURSOR, &cursor, sizeof(cursor)) != UC_ERR_OK || !cursor.spline
+        || uc_mem_read(uc, cursor.spline + SPLINE_POINTS, &points, sizeof(points)) != UC_ERR_OK) return;
+    if (cursor.node[0] == autopilot_route[at].fork && cursor.node[1] >= 0 && told == autopilot_route[at].fork) {
+        fprintf(report, "autopilot_route_passed fork=%" PRId32 " wanted=%" PRId32 " took=%" PRId32 " progress_bp=%u\n", cursor.node[0],
+            autopilot_route[at].next, cursor.node[1], track_sample.progress_bp);
+        at = (at + 1) % autopilot_forks;
+        told = -1;
+    }
+    uint16_t point[4];  // ways on, ways back, first and second way on
+    if (uc_mem_read(uc, points + (uint32_t)autopilot_route[at].fork * POINT_BYTES, point, sizeof(point)) != UC_ERR_OK || point[0] != 2) return;
+    const bool second = autopilot_route[at].next == point[3];
+    if (!second && autopilot_route[at].next != point[2]) return;
+    const uint32_t rule = second ? SECOND : FIRST;
+    const float range[2] = {-1.0f, 2.0f};
+    if (uc_mem_write(uc, second ? SECOND_FROM : FIRST_FROM, range, sizeof(range)) != UC_ERR_OK
+        || uc_mem_write(uc, RULE, &rule, sizeof(rule)) != UC_ERR_OK || told == autopilot_route[at].fork) return;
+    told = autopilot_route[at].fork;
+    fprintf(report, "autopilot_route_chosen fork=%" PRId32 " next=%" PRId32 " rule=%" PRIu32 " progress_bp=%u\n", autopilot_route[at].fork,
+        autopilot_route[at].next, rule, track_sample.progress_bp);
+}
+
+// Punkt 88 (marker autopilot-side-line): where the track forks the opponents toss a coin (swrSpline_CursorStep takes next1 or next2). The
+// autopilot takes the second line at the first fork it meets: the node the cursor has just appended is replaced.
+static void take_side_line(uc_engine *uc)
+{
+    enum { CURSOR = 0xac, SPLINE_POINTS = 0x0c, POINT_BYTES = 84, SECOND_LINE = 4 };
+    struct { uint32_t spline; float speed, t, length; int32_t node[4], end, start, selector, flags; } cursor;
+    const uint32_t pod = race_drive_autopilot_pod();
+    uint32_t points;
+    uint16_t point[4];
+    if (!pod || uc_mem_read(uc, pod + CURSOR, &cursor, sizeof(cursor)) != UC_ERR_OK || !cursor.spline || cursor.node[2] < 0
+        || uc_mem_read(uc, cursor.spline + SPLINE_POINTS, &points, sizeof(points)) != UC_ERR_OK
+        || uc_mem_read(uc, points + (uint32_t)cursor.node[2] * POINT_BYTES, point, sizeof(point)) != UC_ERR_OK
+        || point[0] < 2) return;
+    int32_t next = -1;
+    for (unsigned i = 0; i < autopilot_forks; ++i)
+        if (autopilot_route[i].fork == cursor.node[2]) next = autopilot_route[i].next;
+    if (next < 0 && autopilot_side_line) next = point[3];
+    if (next == cursor.node[3] || (next != point[2] && next != point[3])) return;
+    cursor.node[3] = next;
+    if (next == point[3]) cursor.flags |= SECOND_LINE;
+    else cursor.flags &= ~SECOND_LINE;
+    uc_mem_write(uc, pod + CURSOR, &cursor, sizeof(cursor));
+    fprintf(report, "autopilot_route_taken fork=%" PRId32 " next=%" PRId32 " progress_bp=%u\n", cursor.node[2], next,
+        track_sample.progress_bp);
+    autopilot_side_line = false;
+}
+
+// Punkt 90 (marker race-racer): RIGHT until the wanted pod is chosen, then the session confirms it (it waits for race_racer_chosen).
+static void choose_racer(uc_engine *uc, int32_t screen, bool race_active)
+{
+    enum { PICK = 0x00e295d0, PER = 14, HOLD = 2, SETTLED = 40, LIMIT = 1500 };
+    static unsigned frames, settled;
+    int32_t pick;
+    if (wanted_racer < 0 || !input || race_active || race_load_count > 1 || screen != 9
+        || uc_mem_read(uc, PICK, &pick, sizeof(pick)) != UC_ERR_OK) return;
+    ++frames;
+    settled = pick == wanted_racer ? settled + 1 : 0;
+    input->menu_probe_buttons = !settled && frames % PER < HOLD ? SCE_CTRL_RIGHT : 0;
+    if (settled < SETTLED && frames < LIMIT) return;
+    fprintf(report, "race_racer_chosen=%" PRId32 " wanted=%d frames=%u\n", pick, wanted_racer, frames);
+    fflush(report);
+    input->menu_probe_buttons = 0;
+    wanted_racer = -1;
+}
+
 // Diagnostic (marker flicker-capture): 40 consecutive images at three points
 // of the first lap, each with the depth decisions of the same scene.
 static void flicker_probe(void)
@@ -3740,6 +4074,30 @@ static void apply_player_model_detail(uc_engine *uc)
 }
 #endif
 
+#if VITA_GOG_RACE_PLAY
+// 11.84: test drives only, see stuck_pilot.h.
+static void free_stuck_pod(uc_engine *uc, uint32_t pod)
+{
+    enum { SCORE_RACE_TIME = 0x74, POD_FLAGS = 0x60, STATE = 0xf, RACING = 2, DEAD = 0x4000 };
+    static StuckPilot pilot;
+    static unsigned load;
+    uint32_t score, flags;
+    float seconds;
+    if (load != race_load_count) pilot = (StuckPilot){0};
+    load = race_load_count;
+    if (uc_mem_read(uc, LOCAL_SCORE, &score, sizeof(score)) != UC_ERR_OK || !score
+        || uc_mem_read(uc, score + SCORE_RACE_TIME, &seconds, sizeof(seconds)) != UC_ERR_OK
+        || uc_mem_read(uc, pod + POD_FLAGS, &flags, sizeof(flags)) != UC_ERR_OK || (flags & STATE) != RACING) return;
+    const unsigned bits = stuck_pilot_step(&pilot, seconds, track_sample.last_lap * 10000 + (int)track_sample.progress_bp);
+    if (!bits || (flags & DEAD)) return;
+    flags |= bits;
+    uc_mem_write(uc, pod + POD_FLAGS, &flags, sizeof(flags));
+    fprintf(report, "race_tempo_reset count=%u kind=%s lap=%" PRId32 " progress_bp=%u frame=%" PRIu32 " race_s=%.1f load=%u\n", pilot.resets,
+        bits == STUCK_PILOT_AHEAD ? "ahead" : "respawn", track_sample.last_lap + 1, track_sample.progress_bp, track_sample.number,
+        (double)seconds, race_load_count);
+}
+#endif
+
 void race_drive_present(uc_engine *uc, uint64_t graphics_us, uint64_t win32_us)
 {
 #if VITA_GOG_RACE_PLAY
@@ -3764,6 +4122,7 @@ void race_drive_present(uc_engine *uc, uint64_t graphics_us, uint64_t win32_us)
             uc_mem_write(uc, pod + POD_FLAGS, &flags, sizeof(flags));
             fprintf(report, "race_tempo pod=%08" PRIx32 " load=%u\n", pod, race_load_count);
         }
+        free_stuck_pod(uc, pod);
     }
     const int32_t screen = race_drive_menu_screen(uc);
     uint32_t manual_score = 0;
@@ -3798,9 +4157,13 @@ void race_drive_present(uc_engine *uc, uint64_t graphics_us, uint64_t win32_us)
     pod_close_photo_probe(race_active);
     preview_photo_probe(screen, race_active);
     preview_racer_probe(screen, race_active);
+    choose_racer(uc, screen, race_active);
 #endif
     vita_graphics_note_stage(screen, race_load_count, race_active);
+    race_report_driving(race_active);
     menu_quad_frame(screen, race_active);
+    draw_version_line(uc, screen, race_active);
+    if (!race_active) skip_award_ceremony(uc, screen);
     input->menu_gui = race_drive_menu_gui(uc);
     scripted_main_cursor = menu_focus_test && screen == HANGAR_SPLASH && !race_active;
     if (gog_isolated_saves && (!gog_headless_benchmark || menu_focus_test) && !race_active) report_main_menu_focus(uc, screen);
@@ -3899,7 +4262,10 @@ void race_drive_present(uc_engine *uc, uint64_t graphics_us, uint64_t win32_us)
             fprintf(report, "race_manual_active=%u joystick=%u\n", race_active, (unsigned)input->joystick_acquired);
             // 18. Dezember (Punkt 61): run time of the port's threads over the race (thread_load.c).
             if (race_active) thread_load_begin();
-            else thread_load_report(report);
+            else {
+                thread_load_report(report);
+                if (!gog_diagnostics) race_native_report(report);  // 11.87: tests write it every 600 pictures (race_native_tick_end)
+            }
             fflush(report);
             if (race_active) {
                 if (visible_route && !visible_route_started) visible_route_since = sceKernelGetSystemTimeWide();
@@ -3914,6 +4280,16 @@ void race_drive_present(uc_engine *uc, uint64_t graphics_us, uint64_t win32_us)
             if (gog_isolated_saves && !gog_headless_benchmark)
                 gpu_timing_visible_race(report, race_load_count, track_sample.number);
             update_visible_route(uc, manual_pod);
+            if (autopilot_forks) choose_route(uc);
+            if (autopilot_side_line || autopilot_forks) take_side_line(uc);
+            // Every eighth picture, each time further on in the scene tree.
+            if (track_sample.last_lap == 0 && track_sample.progress_bp >= lose_from && track_sample.progress_bp < lose_to
+                && track_sample.number % 8 == 0) {
+                static const unsigned nodes[] = {1, 12, 40, 90, 160, 260, 400, 600, 900, 1300};
+                const unsigned node = nodes[lose_count++ % (sizeof(nodes) / sizeof(*nodes))];
+                fprintf(report, "race_picture_lost=%u node=%u progress_bp=%u\n", lose_count, node, track_sample.progress_bp);
+                race_tick_lose_picture(node);
+            }
 #if VITA_GOG_WORLD_CULL
             flicker_probe();
 #endif
@@ -4038,10 +4414,12 @@ void race_drive_present(uc_engine *uc, uint64_t graphics_us, uint64_t win32_us)
             race_screen = screen;
             race_screen_load = race_load_count;
         }
-        const bool postrace = postrace_fast && !race_active && postrace_course(uc, screen);
+        const PostraceScene scene = postrace_fast && !race_active ? postrace_scene(uc, screen) : POSTRACE_NONE;
+        const bool postrace = scene != POSTRACE_NONE;
         const bool prestart = prestart_scene();
         outside_race_scene = (prestart || postrace) && !outside_race_old;
-        win32_input_after_finish(postrace);
+        win32_input_after_finish(scene == POSTRACE_TIMES);
+        note_postrace_ending(scene == POSTRACE_ENDING);
         prestart_pictures += prestart && outside_race_scene && prestart_parallel;
         race_tick_present(race_active || prestart || postrace, 0);
         return;

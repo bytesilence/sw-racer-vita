@@ -7,6 +7,7 @@
 
 bool world_cull_install(uc_engine *uc, FILE *log, ClipImage mapped_image);
 void world_cull_race_start(void);
+void world_cull_report(void);
 void world_cull_present(bool driving);
 void world_cull_view_begin(unsigned load, const char *name, float nominal, float factor, float near, uint32_t camera_hash);
 void world_cull_view_end(void);
@@ -38,6 +39,9 @@ bool world_cull_mesh_clip_begin(uc_engine *uc, uint32_t mesh);
 void world_cull_mesh_clip_end(uc_engine *uc);
 #if VITA_GOG_RACE_SCENE
 bool world_cull_recompiled(uc_engine *uc, const uint32_t args[3], uint32_t *eax, uint16_t *status);
+// 11.61: the same for callers that have box and matrix at hand (scene_walk.c). The matrix is checked once, world_cull_frustum_valid.
+bool world_cull_walk(uint32_t address, const float box[2][3], const WorldCullFrustum *frustum, bool group, unsigned *visibility);
+bool world_cull_frustum_valid(const WorldCullFrustum *frustum);
 typedef struct {
     uint32_t eax;
     uint16_t status;

@@ -43,6 +43,7 @@ unsigned int sceUserMainThreadStackSize __attribute__((used)) = 2 * 1024 * 1024;
 bool gog_headless_benchmark;
 bool gog_benchmark_play_defaults;
 bool gog_isolated_saves;
+bool gog_diagnostics;
 static bool benchmark_display_on;
 #endif
 
@@ -116,7 +117,9 @@ static VitaTestStatus run_and_report(int display_worker_status, int keyboard_cap
 #if VITA_GOG_RACE_PLAY
     // Normal play too: the log reaches the card through a background writer, not from the race thread.
     log = race_report_open(log);
-    race_report_play(!gog_isolated_saves && !gog_headless_benchmark && sceIoRemove("ux0:/data/SW_RACER/log-full.txt") < 0);
+    gog_diagnostics = sceIoRemove("ux0:/data/SW_RACER/log-full.txt") >= 0 || gog_isolated_saves || gog_headless_benchmark;
+    race_report_play(!gog_diagnostics);
+    race_report_thin((gog_isolated_saves || gog_headless_benchmark) && sceIoRemove("ux0:/data/SW_RACER/log-every-picture.txt") < 0);
 #endif
     fprintf(log, "racer_version=%s build=%s release=%d\n", VITA_GOG_RELEASE ? VITA_GOG_RELEASE_NAME : "test",
         VITA_GOG_BUILD_VERSION, VITA_GOG_RELEASE ? 1 : 0);

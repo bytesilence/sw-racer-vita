@@ -24,7 +24,7 @@ typedef struct {
     uint32_t position, stall_us;
     uint64_t written, played, start_us; // start_us: film time of the first sample
     unsigned gaps;
-    bool started, muted, playing[VITA_AUDIO_VOICES];
+    bool started, muted, beside_game, playing[VITA_AUDIO_VOICES];
 } MovieSound;
 
 typedef struct {
@@ -37,7 +37,7 @@ typedef struct {
     bool skip;
 } Movie;
 
-// The game stands still during the film, so no one else starts or stops a voice. All others wait where they are: the film has its
+// Films on the game thread: the game stands still, so no one else starts or stops a voice. All others wait where they are: the film has its
 // own music, and the streams of the game are not refilled meanwhile.
 static void pause_game_sound(MovieSound *sound)
 {
@@ -64,7 +64,7 @@ static void resume_game_sound(const MovieSound *sound)
 
 static void open_sound(MovieSound *sound, const smush_info *info, float gain)
 {
-    if (!sound->muted || !info->audio_rate) return;
+    if (!(sound->muted || (sound->beside_game && vita_audio_available())) || !info->audio_rate) return;
     const size_t bytes = (size_t)RING_FRAMES * info->audio_channels * sizeof(int16_t);
     VitaAudioBuffer *ring = calloc(1, sizeof(*ring) + bytes);
     if (!ring) return;
@@ -77,7 +77,8 @@ static void open_sound(MovieSound *sound, const smush_info *info, float gain)
         ring->bytes = (unsigned)bytes;
         *sound->voice = (VitaAudioVoice){.buffer = ring, .refs = 1, .rate = info->audio_rate, .channels = info->audio_channels,
             .step = (uint32_t)(((uint64_t)info->audio_rate << 16) / VITA_AUDIO_RATE), .loop = true, .pitch = 1, .gain = gain,
-            .pan_left = 1, .pan_right = 1, .distance_scale = 1, .min_distance = 1, .max_distance = 10000};
+            .pan_left = 1, .pan_right = 1, .distance_scale = 1, .min_distance = 1, .max_distance = 10000,
+            .film = sound->beside_game};
     } else {
         free(ring);
     }
@@ -148,9 +149,15 @@ static void close_sound(Movie *movie)
     vita_audio_unlock();
 }
 
+static bool stopped(const Movie *movie) { return movie->platform->stopped && movie->platform->stopped(); }
+
 // One look at clock, sound and buttons. The sound leads the clock, because the mixer cannot be slowed down.
 static uint64_t film_time(Movie *movie)
 {
+    if (stopped(movie)) {
+        movie->skip = true;
+        return movie->last_step - movie->base;
+    }
     const uint64_t now = movie->platform->now();
     const uint64_t step = now - movie->last_step;
     MovieSound *sound = &movie->sound;
@@ -241,8 +248,8 @@ MovieReport movie_play(const MoviePlatform *platform, smush_read_fn read, void *
         return report;
     }
     // Cross is often still down from the choice before the film. Only a new press skips.
-    *movie = (Movie){.platform = platform, .held = platform->buttons()};
-    pause_game_sound(&movie->sound);
+    *movie = (Movie){.platform = platform, .held = platform->buttons(), .sound.beside_game = platform->beside_game};
+    if (!platform->beside_game) pause_game_sound(&movie->sound);
     smush_decoder *decoder = smush_open(read, file, &movie->info, &report.status);
     if (decoder) {
         report.total = movie->info.frame_count;
@@ -257,9 +264,10 @@ MovieReport movie_play(const MoviePlatform *platform, smush_read_fn read, void *
         smush_close(decoder);
         if (report.end == MOVIE_SKIPPED) {
             const uint64_t released = platform->now() + RELEASE_US;
-            while (platform->buttons() && platform->now() < released) platform->wait(POLL_US);
+            while (!stopped(movie) && platform->buttons() && platform->now() < released) platform->wait(POLL_US);
         }
     }
+    if (report.end != MOVIE_FINISHED && stopped(movie)) report.end = MOVIE_STOPPED;  // the file is not to blame
     resume_game_sound(&movie->sound);
     report.sound_gaps = movie->sound.gaps;
     report.resyncs = movie->resyncs;
@@ -306,7 +314,7 @@ static bool vita_show(const uint16_t *pixels, unsigned width, unsigned height)
     return vita_graphics_present(screen, report_log, pixels, width, height);
 }
 
-static uint32_t vita_buttons(void)
+uint32_t movie_player_buttons(void)
 {
     SceCtrlData pad;
     return sceCtrlPeekBufferPositive(0, &pad, 1) > 0 ? pad.buttons & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE | SCE_CTRL_START) : 0;
@@ -317,18 +325,37 @@ static long vita_read(void *file, void *buffer, size_t size)
     return sceIoRead(*(const SceUID *)file, buffer, size);
 }
 
+int movie_player_file(const char *root, const char *name)
+{
+    char path[256];
+    const int length = snprintf(path, sizeof(path), "%s/data/anims/%s", root, name);
+    return length > 0 && (size_t)length < sizeof(path) ? sceIoOpen(path, SCE_O_RDONLY, 0) : -1;
+}
+
+void movie_player_report(FILE *log, const char *name, const MovieReport *report, float gain)
+{
+    static const char *const ends[] = {"finished", "skipped", "not_opened", "damaged", "no_picture", "stopped"};
+    static const char *const states[] = {"ok", "end", "argument", "memory", "read", "gzip", "format"};
+    const MovieReport r = *report;
+    if (r.end == MOVIE_NOT_OPENED) {
+        fprintf(log, "movie_skipped=%s name=%s\n", states[r.status], name);
+        return;
+    }
+    fprintf(log, "movie name=%s end=%s state=%s frames=%u/%u shown=%u dropped=%u decode_us=%" PRIu64 " decode_max_us=%" PRIu64
+        " sound=%u volume=%.2f sound_gaps=%u resyncs=%u pauses=%u memory=%u duration_ms=%" PRIu64 "\n",
+        name, ends[r.end], states[r.status], r.frames, r.total, r.shown, r.dropped, r.frames ? r.decode_us / r.frames : 0,
+        r.decode_max_us, (unsigned)r.sound, (double)gain, r.sound_gaps, r.resyncs, r.pauses, (unsigned)r.memory,
+        r.duration_us / 1000);
+}
+
 bool movie_player_play(VitaGraphics *graphics, FILE *log, const char *root, const char *name)
 {
-    static const char *const ends[] = {"finished", "skipped", "not_opened", "damaged", "no_picture"};
-    static const char *const states[] = {"ok", "end", "argument", "memory", "read", "gzip", "format"};
-    static const MoviePlatform platform = {vita_now, vita_wait, vita_show, vita_buttons};
+    static const MoviePlatform platform = {.now = vita_now, .wait = vita_wait, .show = vita_show, .buttons = movie_player_buttons};
     if (!enabled) {
         fprintf(log, "movie_skipped=off name=%s\n", name);
         return false;
     }
-    char path[256];
-    const int length = snprintf(path, sizeof(path), "%s/data/anims/%s", root, name);
-    SceUID file = length > 0 && (size_t)length < sizeof(path) ? sceIoOpen(path, SCE_O_RDONLY, 0) : -1;
+    SceUID file = movie_player_file(root, name);
     if (file < 0) {
         fprintf(log, "movie_skipped=file name=%s status=0x%08x\n", name, (unsigned)file);
         return false;
@@ -337,15 +364,7 @@ bool movie_player_play(VitaGraphics *graphics, FILE *log, const char *root, cons
     report_log = log;
     const MovieReport r = movie_play(&platform, vita_read, &file, volume);
     sceIoClose(file);
-    if (r.end == MOVIE_NOT_OPENED) {
-        fprintf(log, "movie_skipped=%s name=%s\n", states[r.status], name);
-        return false;
-    }
-    fprintf(log, "movie name=%s end=%s state=%s frames=%u/%u shown=%u dropped=%u decode_us=%" PRIu64 " decode_max_us=%" PRIu64
-        " sound=%u volume=%.2f sound_gaps=%u resyncs=%u pauses=%u memory=%u duration_ms=%" PRIu64 "\n",
-        name, ends[r.end], states[r.status], r.frames, r.total, r.shown, r.dropped, r.frames ? r.decode_us / r.frames : 0,
-        r.decode_max_us, (unsigned)r.sound, (double)volume, r.sound_gaps, r.resyncs, r.pauses, (unsigned)r.memory,
-        r.duration_us / 1000);
-    return true;
+    movie_player_report(log, name, &r, volume);
+    return r.end != MOVIE_NOT_OPENED;
 }
 #endif

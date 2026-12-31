@@ -223,6 +223,20 @@ bool win32_files_open(Win32Files *files, const char *executable_path, bool isola
             if (fd >= 0) sceIoClose(fd);
             fprintf(log, "benchmark_courses=%s\n", written ? "all" : "error");
         }
+        // Marker all-racers: every racer in Free Play, only in this copy. The same two words as the game's own cheat (0x43d9e1: guest
+        // 0xe364b0 for all profiles, 0xe364e8 for the first one).
+        if (sceIoRemove("ux0:/data/SW_RACER/all-racers.txt") >= 0) {
+            static const uint32_t racers = 0x0fffffff;
+            static const unsigned places[] = {0x14, 0x4c};
+            char saved[NATIVE_PATH_SIZE];
+            const int saved_len = snprintf(saved, sizeof(saved), "%s/data/player/tgfd.dat", files->save_root);
+            const SceUID fd = saved_len > 0 && (size_t)saved_len < sizeof(saved) ? sceIoOpen(saved, SCE_O_WRONLY, 0) : -1;
+            bool written = fd >= 0;
+            for (unsigned i = 0; i < sizeof(places) / sizeof(*places); ++i)
+                written = written && sceIoPwrite(fd, &racers, sizeof(racers), places[i]) == (int)sizeof(racers);
+            if (fd >= 0) sceIoClose(fd);
+            fprintf(log, "benchmark_racers=%s\n", written ? "all" : "error");
+        }
     }
     char marker[NATIVE_PATH_SIZE];
     SceIoStat status;

@@ -57,6 +57,8 @@ bool race_tick_scene_world_marker_pending(void);
 void race_tick_scene_world_preload(unsigned generation);
 bool race_tick_scene_tail_requested(void);
 bool race_tick_scene_tail_running(void);
+// Diagnostic (Punkt 88): CPU2 throws away its next picture at this node of the scene tree, as after a late read.
+void race_tick_lose_picture(unsigned node);
 bool race_tick_shared_memory(unsigned index, uint32_t *start, uint32_t *size, const uint8_t **bytes);
 bool race_tick_scene_parallel_requested(void);
 bool race_tick_scene_overlaps(RaceRegion region);
@@ -154,6 +156,9 @@ void race_tick_method_page(uint32_t start, void *bytes);  // win32_audio.c, win3
 uc_err race_tick_map_heap(uc_engine *uc, uint32_t base, uint32_t capacity, uint32_t start, uint32_t end);
 #endif
 RaceRegion race_tick_pending(void);
+#if VITA_GOG_RACE_PLAY
+bool race_tick_course_built(void);  // the last RACE_REGION_LOAD was the pass that converts all meshes of a course
+#endif
 // 09.02 diagnostic (marker menu-outside): phase of the game thread outside the port regions. Both return the
 // previous phase for restoring it; without the marker they do nothing.
 enum {

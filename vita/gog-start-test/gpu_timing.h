@@ -12,6 +12,8 @@ void gpu_timing_start(FILE *log);
 bool gpu_timing_no_vblank(void);
 void gpu_timing_swap_begin(void);
 void gpu_timing_swap_end(void);
+bool gpu_timing_memory_every_swap(void);  // marker gpu-memory-every-picture
+void gpu_timing_note_memory(uint32_t vram, uint32_t ram);  // CPU0: used bytes, for the lines gpu_swap
 void gpu_timing_report(FILE *log);
 uint32_t gpu_timing_last_fragment(void);
 unsigned gpu_timing_input_frame(void);

@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #endif
 
-#include <arm_neon.h>
+#include "neon_compare.h"
 #include <float.h>
 #include <stddef.h>
 #include <unicorn/x86.h>
@@ -921,8 +921,8 @@ static void prepare_frustum(const float (*points)[3], unsigned count, int8_t (*o
                 vmulq_n_f32(y, group_frustum.max_z), vmulq_n_f32(y, group_frustum.min_z)};
             int32_t lanes[6][4];
             for (unsigned plane = 0; plane < 6; ++plane) {
-                const int32x4_t below = vreinterpretq_s32_u32(vcltq_f32(coordinate[plane], limit[plane]));
-                const int32x4_t above = vreinterpretq_s32_u32(vcgtq_f32(coordinate[plane], limit[plane]));
+                const int32x4_t below = vreinterpretq_s32_u32(neon_below(coordinate[plane], limit[plane]));
+                const int32x4_t above = vreinterpretq_s32_u32(neon_above(coordinate[plane], limit[plane]));
                 vst1q_s32(lanes[plane], vsubq_s32(below, above));
             }
             for (unsigned lane = 0; lane < 4; ++lane) {

@@ -51,8 +51,11 @@ typedef struct {
     unsigned width, height;
     unsigned format;
 #if VITA_GOG_RACE_PLAY
-    uint8_t texture_opacity;
+    uint8_t texture_opacity;  // WIN32_TEXTURE_…, 0 not looked at yet
     uint32_t boonta_texture;
+    // 11.91: a source picture whose copy was made while the course loaded: number + 1 and generation of that copy.
+    uint16_t early_copy;
+    unsigned early_generation;
 #endif
     uint32_t texture;
     bool dirty;
@@ -129,7 +132,15 @@ typedef struct {
     unsigned texture_stage_changes;
     unsigned surface_copies;
     bool fill_at_once;  // marker backbuffer-fill-old
+    bool fill_keeps_frame;  // 11.64, marker fill-keeps-frame: see cover_frame
+    unsigned frames_covered;
     unsigned fills_put_off, fills_made_good;
+#if VITA_GOG_RACE_PLAY
+    // 11.94 (point 85): the last whole fill of the back buffer that no 3D scene has taken over yet, see begin_menu_color.
+    bool menu_clear_off, scene_fill_due;  // marker menu-clear-off
+    unsigned scene_fill_surface, menu_color_clears;
+    uint32_t scene_fill_rgb;
+#endif
     unsigned loaded_textures;
     unsigned drawn_batches, drawn_triangles, gpu_frames;
 #if VITA_GOG_RACE_PLAY
@@ -140,6 +151,7 @@ typedef struct {
         bool active, clear_color;
     } deferred_flip;
     bool probe_surface_heap;
+    unsigned early_edits;  // 11.91: source pictures changed after their copy was made (win32_draw_early_texture)
     struct Win32TextureTrace *texture_trace;
     unsigned depth_mode, depth_frame;
     struct BoontaTextureCache *boonta_textures;
@@ -196,6 +208,7 @@ typedef enum { FLAT_PAGE_OFF, FLAT_PAGE_WATCH, FLAT_PAGE_ALWAYS } FlatPageMode;
 void win32_draw_flat_page(FlatPageMode mode);
 // Diagnostic (marker dust-test): log the draw states that use these Direct3D texture objects (at most 80 lines).
 void win32_draw_watch_textures(const uint32_t *objects, unsigned count);
+bool win32_draw_texture_watched(uint32_t object);  // one of these: the ground dust
 // Marker ground-dust-off: draws with the watched textures are left out.
 void win32_draw_hide_watched(bool hide);
 void win32_draw_soften_watched(bool soften);
@@ -205,13 +218,19 @@ void win32_draw_log_watched(bool log);
 void *win32_draw_surface_bytes(uint32_t address, size_t bytes);
 void win32_draw_abandon_picture(void);
 bool win32_draw_world_texture(Win32Draw *draw, uint32_t object, uint32_t *texture);
+// 11.91 (course_textures.c): a copy the game made before its first drawing goes to the GPU at once. If the game changes the source picture
+// after that, the copy follows, as if it had been made at the first drawing.
+bool win32_draw_early_texture(Win32Draw *draw, uint32_t source, uint32_t copy);
 bool win32_draw_retained_texture(const Win32Draw *draw, uint32_t object, uint32_t texture);
+enum { WIN32_TEXTURE_OPAQUE = 1, WIN32_TEXTURE_HOLES, WIN32_TEXTURE_GRADED };
 bool win32_draw_retained_opaque(Win32Draw *draw, uint32_t object);
+bool win32_draw_retained_cutout(Win32Draw *draw, uint32_t object);
 bool win32_draw_boonta_texture_pass(Win32Draw *draw, unsigned pass);
 void win32_draw_boonta_texture_report(Win32Draw *draw, unsigned pass);
 bool win32_draw_boonta_begin(Win32Draw *draw);
 bool win32_draw_boonta_present(Win32Draw *draw, unsigned image);
 bool win32_draw_deferred_flip_begin(uc_engine *uc, Win32Draw *draw);
+bool win32_draw_show_primary(Win32Draw *draw);  // true: the visible surface is on the screen
 void win32_draw_deferred_flip_commit(Win32Draw *draw);
 void win32_draw_deferred_flip_end(Win32Draw *draw);
 void win32_draw_deferred_flip_report(const Win32Draw *draw);

@@ -18,6 +18,4 @@ typedef struct {
 } SplineMatrixCall;
 
 bool spline_matrix_recompiled(uc_engine *uc, SplineMatrixCall *call);
-void spline_map_xy(const uint8_t *basis, const uint32_t (*nodes)[21], unsigned first, unsigned next,
-    float fraction, float xy[2]);
 #endif

@@ -71,6 +71,9 @@ bool world_renderer_attach_track_records(uint32_t group, uint32_t first_record);
 bool world_renderer_consume_track_record(uint32_t record);
 bool world_renderer_consume_track_siblings(uint32_t parent, uint32_t consumer, uint32_t *record,
     unsigned *index, unsigned *child_count);
+bool world_renderer_plume_texture(uint32_t object);  // the exhaust plume of the own pod: drawn without depth writes (win32_draw.c)
+bool world_renderer_plume_depth(void);               // marker plume-depth-old: with them
+void world_renderer_note_plume(unsigned opacity, bool before_start);
 bool world_renderer_coarse_root(uint32_t address);
 bool world_renderer_coarse_pod_root(uint32_t address, uint32_t stack);
 // Diagnostic: the next scene draws the own pod on the original path (photo pairs).
@@ -93,7 +96,7 @@ bool world_renderer_hud_pending(void);
 bool world_renderer_is_hud(void);
 bool world_renderer_before_draw(Win32Device3 *device, bool depth_test, bool depth_write, bool blend, uint32_t texture,
     uint32_t vertex_buffer);
-void world_renderer_scene_mesh(uint32_t node);
+void world_renderer_scene_mesh(uint32_t node, uint32_t mesh);
 // 08.94 diagnostic (marker legacy-mesh-trace): counts race meshes on the old path per scene node.
 void world_renderer_legacy_mesh(uint32_t node, uint32_t model, uint32_t mesh);
 // 09.44 diagnostic (marker scene-counters, race_tick.c): why a track mesh reaches the old rdModel3_DrawMesh.
@@ -149,6 +152,7 @@ void world_renderer_preview_flip_next(void);
 unsigned world_renderer_partial_near(float position[3], unsigned *meshes, unsigned *skipped);
 void world_renderer_scene_done(void);
 void world_renderer_abandon(void);
+void world_renderer_forget_registries(void);
 // 18. Dezember 2026 (Punkt 61): the own pod's relight jobs of this picture, on the helper thread (core3_helper.c).
 void world_renderer_pod_light_help(void);
 void world_renderer_pod_light_probe(uint32_t frame);

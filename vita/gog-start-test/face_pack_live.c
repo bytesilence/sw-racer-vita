@@ -1389,6 +1389,9 @@ bool face_pack_install(uc_engine *uc, FILE *log, ClipImage image)
     const bool color_limit = sceIoRemove("ux0:/data/SW_RACER/face-pack-color-limit.txt") >= 0;
     face_pack_set_color_limit(color_limit);
     fprintf(log, "face_pack_colors=%s\n", color_limit ? "limit64" : "clamped");
+    const bool scalar = sceIoRemove("ux0:/data/SW_RACER/face-pack-scalar.txt") >= 0;
+    face_pack_set_scalar(scalar);
+    fprintf(log, "face_pack_vertices=%s\n", scalar ? "scalar" : "regular");
 #endif
     data_image = (ClipImage){clip_image_pointer(&image, DATA_BEGIN, DATA_END - DATA_BEGIN), DATA_BEGIN, DATA_END - DATA_BEGIN};
     if (!data_image.bytes) {

@@ -30,8 +30,8 @@ python=${PYTHON:-python3}
 
 # What this release is built from. Change nothing here unless you know why: the branch profiles in release/profile only
 # match the code these exact versions generate. The VitaSDK image is pinned in release/tools.sh.
-release_name=0.9.0-beta.3
-package_version=00.92
+release_name=0.9.0-beta.4
+package_version=00.93
 pcrecomp_url=https://github.com/sp00nznet/pcrecomp.git
 pcrecomp_commit=a67767bed6ee1085fc6614f34c80ebfc25908f72
 swre_url=https://github.com/tim-tim707/SW_RACER_RE.git
@@ -215,7 +215,7 @@ if [ "${GENERATE_ONLY:-}" = 1 ]; then
 fi
 
 say "Creating the LiveArea images from your game's artwork (a few minutes)"
-if py "$work" "$repo/release/make_livearea.py" "$game" "$work/livearea" >/dev/null; then
+if py "$work" "$repo/release/make_livearea.py" "$game" "$work/livearea" "$release_name" "$exe" >/dev/null; then
     cp -R "$work/livearea/sce_sys/." "$src/sce_sys/"
 else
     printf 'WARNING: no LiveArea images (see the message above). The VPK works without them.\n'
@@ -228,6 +228,7 @@ tool "$work" sh -ec 'git -C "$1" archive "$2" | tar -x -C "$3"
     "$repo/vita/unicorn-test/unicorn-vita.patch"
 
 say "Building in the VitaSDK Docker image with $jobs jobs (10-60 minutes, depending on your PC)"
+printf 'Lines with "warning" are normal here.\n'
 $docker image inspect "$image" >/dev/null 2>&1 || $docker pull "$image"
 $docker run --rm --network none --user "$(id -u):$(id -g)" \
     -v "$work/src/gog-start-test:/src:ro" -v "$work/src/common:/common:ro" -v "$out:/out" \
@@ -243,12 +244,13 @@ $docker run --rm --network none --user "$(id -u):$(id -g)" \
 
 vpk="$work/SW-Racer-Vita-$release_name.vpk"
 cp "$out/gog-race-play-flow/vita-gog-start-test.vpk" "$vpk"
-say "Done"
-printf 'VPK: %s\n' "$vpk"
-if command -v wslpath >/dev/null 2>&1; then
-    printf 'In Windows: %s\n' "$(wslpath -w "$vpk" 2>/dev/null || echo "$vpk")"
-fi
+# build_all.sh goes on with the game data and names the finished folder itself.
 if [ -z "${SW_RACER_BUILD_ALL:-}" ]; then
+    say "Done"
+    printf 'VPK: %s\n' "$vpk"
+    if command -v wslpath >/dev/null 2>&1; then
+        printf 'In Windows: %s\n' "$(wslpath -w "$vpk" 2>/dev/null || echo "$vpk")"
+    fi
     printf 'Install it with VitaShell and copy the game data (prepare_game_data.py) to ux0:data/SW_RACER,\n'
     printf 'or use release/build_all.sh, which prepares everything in one folder.\n'
     printf 'This VPK contains code and images made from your copy of the game. Do not share it.\n'

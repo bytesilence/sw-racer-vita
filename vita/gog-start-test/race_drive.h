@@ -61,10 +61,13 @@ bool race_drive_pod_effects_replay(void);
 unsigned race_drive_boonta_frame(void);
 unsigned race_drive_prestart_pictures(void);  // pictures of the camera flight and countdown with the native track, stays until the next load
 bool race_drive_before_start(void);  // from the load of a course to its first race frame
+bool race_drive_outside_race(uc_engine *uc);  // the course is shown without a race: camera flight, countdown, times after the finish
 unsigned race_drive_race_progress(void);
+int race_drive_race_lap(void);  // from 0
 bool race_drive_boonta_tick_profile(void);
 bool race_drive_boonta_tick_sampled(void);
 bool race_drive_region_sampled(void);
+bool race_drive_region_sampled_at(unsigned picture);
 bool race_drive_menu_sampled(void);
 bool race_drive_menu_outside(void);
 int32_t race_drive_menu_sample_screen(void);

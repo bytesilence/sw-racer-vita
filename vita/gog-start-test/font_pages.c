@@ -17,16 +17,44 @@ static const uint32_t fonts[] = {0x4bf918, 0x4bf8b0, 0x4bf848, 0x4bf980, 0x4bf7e
 static uint8_t pages[PAGES][POINTS];
 static uint16_t *smoothed[PAGES];
 static unsigned page_count, replaced;
-static bool enabled;
+static bool enabled, dash_ready;
 static FILE *report;
 // 11.03 (Punkt 52 b, user's choice of 18. Dezember): the edge is drawn over 0.30 instead of 0.18 of the coverage range, about
 // one screen pixel of anti-aliasing (0.18 left stairs on slanted strokes). ux0:/data/SW_RACER/font-edge.txt (hundredths, stays
 // on the card) sets another width for trials, from 5 to 60.
 static float edge = 0.30f;
 
+// 11.62: the hyphen of the smallest font with letters is three points wide and looks like a dot in the version line of the main menu. The
+// letter @ of this font is empty; it becomes a dash as wide as the bars of the letters, in an empty place of the page. Only the version
+// line uses it (race_drive.c draw_version_line, release/make_livearea.py draws the same).
+static void add_dash(uc_engine *uc)
+{
+    enum { FONT = 0x4bf918, FONT_PAGE = 0x4bc620, GLYPHS = 0x4bee40, COLUMN = 2, ROW = 113, BYTES = 3 };
+    static const uint8_t rows[2][BYTES] = {{0xff, 0xff, 0xf0}, {0x55, 0x55, 0x50}}, empty[BYTES];
+    static const int16_t empty_letter[8] = {0, 8, 0, 0, -1, -1, -1, 15}, dash[8] = {0, 8, -3, -1, COLUMN, ROW, 5, 2};
+    const uint32_t letter = GLYPHS + 16 * (FONT_PAGES_DASH - ' '), place = FONT_PAGE + (ROW * WIDTH + COLUMN) / 2;
+    uint32_t page = 0, glyphs = 0;
+    int16_t old_letter[8];
+    uint8_t old[2][BYTES];
+    bool fits = uc_mem_read(uc, FONT + 8, &page, sizeof(page)) == UC_ERR_OK && page == FONT_PAGE
+        && uc_mem_read(uc, FONT + 0x5c, &glyphs, sizeof(glyphs)) == UC_ERR_OK && glyphs == GLYPHS
+        && uc_mem_read(uc, letter, old_letter, sizeof(old_letter)) == UC_ERR_OK && !memcmp(old_letter, empty_letter, sizeof(old_letter));
+    for (unsigned i = 0; fits && i < 2; ++i)
+        fits = uc_mem_read(uc, place + i * WIDTH / 2, old[i], BYTES) == UC_ERR_OK && !memcmp(old[i], empty, BYTES);
+    for (unsigned i = 0; fits && i < 2; ++i) fits = uc_mem_write(uc, place + i * WIDTH / 2, rows[i], BYTES) == UC_ERR_OK;
+    dash_ready = fits && uc_mem_write(uc, letter, dash, sizeof(dash)) == UC_ERR_OK;
+    fprintf(report, "font_dash=%u\n", dash_ready);
+}
+
+bool font_pages_dash(void)
+{
+    return dash_ready;
+}
+
 void font_pages_load(uc_engine *uc, FILE *log)
 {
     report = log;
+    add_dash(uc);
     // 11.02: on by default for the user's look on the Slim; marker font-smooth-off shows the original pages for one start.
     sceIoRemove("ux0:/data/SW_RACER/font-smooth.txt");  // opt-in marker of 10.93
     enabled = sceIoRemove("ux0:/data/SW_RACER/font-smooth-off.txt") < 0;

@@ -1,6 +1,8 @@
 // Runtime of the whole-function translations on the Vita (see race_native.h).
+#include "gog_start.h"
 #include "race_native.h"
 #include "native_runtime.h"
+#include "spline_hits.h"
 
 #include <stdarg.h>
 #include <inttypes.h>
@@ -27,6 +29,8 @@ bool race_native_fiber_host;
 uintptr_t race_native_page[1u << 20], race_native_write_page[1u << 20];
 uint16_t race_native_x87_sticky, race_native_x87_control;
 uint32_t race_native_loop_budget, race_native_call_depth;
+bool race_base_colors;
+unsigned race_base_counts[2];
 void (*race_native_fail)(uint32_t address, unsigned reason);
 
 enum { NOT_MAPPED = 1, SHADOW_PAGES = 256, PAGE = 4096, STACK_SLACK = 0x10000, FIRST_FAILS = 8 };
@@ -615,6 +619,11 @@ void (*race_native_indirect(uint32_t target))(CPU *)
     if (index < 0) return NULL;
     ++fiber_stats.direct_indirect;
     ++stats[index].calls;
+#if VITA_GOG_RACE_PLAY
+    // 11.74: during a course line of a load, the stored answers of its rays stand in front (spline_hits.h).
+    if (__builtin_expect(target == SPLINE_HITS_SAMPLE, false))
+        return (void (*)(CPU *))spline_hits_translation((void (*)(void *))race_native_table[index].run);
+#endif
     return race_native_table[index].run;
 }
 
@@ -826,8 +835,8 @@ void race_native_tick_end(void)
     const unsigned kind = race_native_frame_on;
     tick_time.total[kind] += sceKernelGetSystemTimeWide() - tick_time.began;
     ++tick_time.frames[kind];
-    // Cumulative report; the race may end with a forced close.
-    if ((tick_time.frames[0] + tick_time.frames[1]) % 600 == 0) race_native_report(native_log);
+    // Cumulative report; the race may end with a forced close. 285 lines: the next picture took 1.5 to 5 ms longer. Tests only since 11.87.
+    if (gog_diagnostics && (tick_time.frames[0] + tick_time.frames[1]) % 600 == 0) race_native_report(native_log);
 }
 
 uint64_t race_native_handover_total(void)

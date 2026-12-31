@@ -296,6 +296,17 @@ if(VITA_GOG_RACE_TICK_DIR)
         set_property(SOURCE ${native_generated} APPEND PROPERTY COMPILE_OPTIONS "-w")
         if(VITA_GOG_RACE_PLAY)
             target_sources(vita_gog_start_test PRIVATE load_paths.c)  # 11.45: materials and pictures of the loaders
+            target_sources(vita_gog_start_test PRIVATE scene_walk.c)  # 11.55: the scene tree on CPU2
+            set_source_files_properties(scene_walk.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-strict-aliasing")
+            target_sources(vita_gog_start_test PRIVATE tree_walk.c)  # 12.18: rays and balls through the course model
+            set_source_files_properties(tree_walk.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-strict-aliasing")
+            target_sources(vita_gog_start_test PRIVATE minimap_points.c)  # 11.68: the course line on the minimap
+            set_source_files_properties(minimap_points.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+            target_sources(vita_gog_start_test PRIVATE model_animation.c)  # 11.96: the moving parts of the models
+            set_source_files_properties(model_animation.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-strict-aliasing")
+            target_sources(vita_gog_start_test PRIVATE menu_text.c)  # 11.75: the texts of a menu page that is gone
+            target_sources(vita_gog_start_test PRIVATE spline_hits.c)  # 11.74: the rays of the course line, kept on the card
+            set_source_files_properties(spline_hits.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
         endif()
         if(VITA_GOG_RACE_PLAY AND EXISTS "${VITA_GOG_NATIVE_DIR}/frame_gap_pages.c")
             # 11.41: the code between the regions of a race picture (frame_gap.c, generate_frame_gap.py).
@@ -364,7 +375,7 @@ if(VITA_GOG_RACE_TICK_DIR)
         else()
             set(VPK_VERSION 03.33)
         endif()
-        target_sources(vita_gog_start_test PRIVATE input_latency.c race_report.c vita_audio.c win32_audio.c static_track.c gpu_timing.c render_thread.c menu_quad.c hud_sprite_cache.c boonta_replay.c scene_tick_probe.c write_set.c frame_image.c core3_helper.c fast_memory.c race_view_serial.c unicorn_ledger.c race_scene_model.c race_scene_hud.c race_scene_world_mesh.c world_renderer.c vertex_light.c world_scene_plan.c world_root_clip.c wide_view.c text_entry.c smush.c movie_player.c)
+        target_sources(vita_gog_start_test PRIVATE input_latency.c race_report.c vita_audio.c win32_audio.c static_track.c gpu_timing.c render_thread.c menu_quad.c hud_sprite_cache.c boonta_replay.c scene_tick_probe.c write_set.c frame_image.c core3_helper.c fast_memory.c race_view_serial.c unicorn_ledger.c race_scene_model.c race_scene_hud.c race_scene_world_mesh.c world_renderer.c vertex_light.c world_scene_plan.c world_root_clip.c wide_view.c text_entry.c smush.c movie_player.c movie_start.c texture_watch.c course_textures.c menu_order.c picture_limit.c)
         set_source_files_properties(race_scene_world_mesh.c world_root_clip.c vertex_light.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
         # 19. Dezember (Punkt 61): small memcpy/memset without the call into the system module; the loops there must stay loops.
         set_source_files_properties(fast_memory.c PROPERTIES COMPILE_OPTIONS "-fno-tree-loop-distribute-patterns;-fno-builtin")

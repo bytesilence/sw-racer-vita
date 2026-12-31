@@ -86,7 +86,7 @@ if ! command -v docker >/dev/null 2>&1; then
 Settings > Resources > WSL integration for Ubuntu, then run this again."
     elif [ "$os" = Linux ] && command -v apt-get >/dev/null 2>&1; then
         note "Docker is not installed. This script can install it now with apt (the packages docker.io and docker-buildx)."
-        note "sudo asks for your password."
+        [ "$(id -u)" = 0 ] || note "sudo asks for your password."
         ask "Install Docker now?" || fail "Docker is needed. Install it and run this again."
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-buildx \
@@ -113,7 +113,8 @@ if [ "$state" = down ]; then
         note "Starting Docker Desktop and waiting for it (up to 3 minutes)."
         open -a Docker 2>/dev/null || true
     elif [ "$os" = Linux ]; then
-        note "Starting the Docker service (sudo asks for your password)."
+        if [ "$(id -u)" = 0 ]; then note "Starting the Docker service."
+        else note "Starting the Docker service (sudo asks for your password)."; fi
         sudo systemctl start docker 2>/dev/null || sudo service docker start || true
     fi
     waited=0
@@ -315,11 +316,21 @@ say "Preparing the game data"
 mkdir -p "$output"
 output=$(CDPATH= cd -- "$output" && pwd)
 check_mountable "$output"
-# $saves is empty or one option, so it is split on purpose.
-logged run_tools none "$output" "$repo:ro" "$game:ro" "$output" -- \
-    python3 -B "$repo/release/prepare_game_data.py" "$game" --output "$output" --force --part-of-build $saves
-[ "$status" = 0 ] && [ -f "$output/SW_RACER/SWEP1RCR.EXE" ] \
-    || fail "the game data could not be prepared (see the messages above). The log is in $log"
+# An update does not change the game data: keep what an earlier run prepared from the same game with the same tool. With
+# --with-saves it is always prepared again, because your progress may have changed.
+data_stamp="$(cksum < "$repo/release/prepare_game_data.py") $game"
+if [ -z "$saves" ] && [ -f "$output/SW_RACER/SWEP1RCR.EXE" ] && [ "$(cat "$output/.game-data" 2>/dev/null)" = "$data_stamp" ]; then
+    note "The game data is there already, from an earlier run. Nothing to do."
+    note "To prepare it again, delete the folder SW_RACER in $output and start the build again."
+else
+    rm -f "$output/.game-data"
+    # $saves is empty or one option, so it is split on purpose.
+    logged run_tools none "$output" "$repo:ro" "$game:ro" "$output" -- \
+        python3 -B "$repo/release/prepare_game_data.py" "$game" --output "$output" --force --part-of-build $saves
+    [ "$status" = 0 ] && [ -f "$output/SW_RACER/SWEP1RCR.EXE" ] \
+        || fail "the game data could not be prepared (see the messages above). The log is in $log"
+    [ -n "$saves" ] || printf '%s\n' "$data_stamp" > "$output/.game-data"
+fi
 
 # 5. The folder for the Vita --------------------------------------------------------------------------------------------
 # After an update the folder may still hold the VPK of the version before.
@@ -349,10 +360,11 @@ note "Everything for the Vita is in: $output"
 if is_wsl && command -v wslpath >/dev/null 2>&1; then
     note "In Windows: $(wslpath -w "$output" 2>/dev/null || echo "$output")"
 fi
-note "  $(basename -- "$vpk")   install with VitaShell"
-note "  SW_RACER/                      copy to ux0:data/"
-note "  PSVshell/BYTS00001             optional, copy to ur0:data/PSVshell/profiles/"
-note "  COPY-TO-VITA.txt               these steps"
+row() { printf '  %-36s %s\n' "$1" "$2"; }
+row "SW_RACER/" "copy to ux0:data/"
+row "$(basename -- "$vpk")" "install with VitaShell"
+row "PSVshell/BYTS00001" "optional, copy to ur0:data/PSVshell/profiles/"
+row "COPY-TO-VITA.txt" "these steps"
 note "Updating from an earlier version? Then only install the new VPK. Game data and saves stay on the Vita."
 note "Do not share the VPK or the game data: they are made from your copy of the game."
 if [ -t 1 ]; then

@@ -43,6 +43,11 @@ static struct { uint64_t started, submitted; uint32_t fence; } late_swaps[DISPLA
 static Observation observations[NOTIFICATION_CAPACITY];
 static _Atomic(FrameTiming *) swapping;
 static bool requested, no_vblank, visible_race_trace, jit_race_trace, active_capture;
+// 11.56: asking vitaGL for its free memory after each swap took about 8 ms on CPU0. The picture was handed back that much later, and the
+// next flip of the game thread waited for it, only in tests with GPU timing. The lines now repeat the last values of the stage samples
+// (vita_graphics.c sample_graphics_stage). Marker gpu-memory-every-picture: after every swap, as until 11.55.
+static bool memory_every_swap;
+static uint32_t memory_vram, memory_ram;
 enum { VISIBLE_RACE_WINDOW = 136 };
 typedef struct {
     UnicornVitaProfile totals;
@@ -410,6 +415,8 @@ bool gpu_timing_configure(FILE *log)
     }
     requested = true;
     no_vblank = !strcmp(option, "no-wait\n");
+    memory_every_swap = sceIoRemove("ux0:/data/SW_RACER/gpu-memory-every-picture.txt") >= 0;
+    fprintf(log, "gpu_memory_query=%s\n", memory_every_swap ? "every_swap" : "stage_samples");
     visible_race_trace = sceIoRemove("ux0:/data/SW_RACER/visible-scanout.txt") >= 0;
     activation_requested = sceIoRemove("ux0:/data/SW_RACER/display-activation.txt") >= 0;
     if (activation_requested) {
@@ -475,6 +482,17 @@ void gpu_timing_swap_begin(void)
     atomic_store_explicit(&swapping, sample, memory_order_release);
 }
 
+bool gpu_timing_memory_every_swap(void)
+{
+    return memory_every_swap;
+}
+
+void gpu_timing_note_memory(uint32_t vram, uint32_t ram)
+{
+    memory_vram = vram;
+    memory_ram = ram;
+}
+
 void gpu_timing_swap_end(void)
 {
     FrameTiming *sample = atomic_exchange_explicit(&swapping, NULL, memory_order_acq_rel);
@@ -487,8 +505,10 @@ void gpu_timing_swap_end(void)
     } else {
         sample->ended = sceKernelGetSystemTimeWide();
         sample->completed_after = completed();
-        sample->used_vram = vglMemTotal(VGL_MEM_VRAM) - vglMemFree(VGL_MEM_VRAM);
-        sample->used_ram = vglMemTotal(VGL_MEM_RAM) - vglMemFree(VGL_MEM_RAM);
+        if (memory_every_swap) gpu_timing_note_memory(vglMemTotal(VGL_MEM_VRAM) - vglMemFree(VGL_MEM_VRAM),
+            vglMemTotal(VGL_MEM_RAM) - vglMemFree(VGL_MEM_RAM));
+        sample->used_vram = memory_vram;
+        sample->used_ram = memory_ram;
     }
     atomic_store_explicit(&finished_swaps, swaps, memory_order_release);
 }

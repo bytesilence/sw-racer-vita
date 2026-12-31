@@ -3,14 +3,15 @@
 
 #include "worker_samples.h"
 
+#include "neon_compare.h"
 #include "projection_math.h"
 #if VITA_GOG_RACE_PLAY
 #include "race_tick.h"
 #endif
 
 #include <inttypes.h>
-#include <arm_neon.h>
 #include <math.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <unicorn/x86.h>
 
@@ -56,6 +57,10 @@ static bool trace_next, watch_every, watch_depth;
 static unsigned watch_frame;
 static unsigned clear_checked;
 static bool clear_failed;
+static bool corners_old;  // marker cull-corners-old: the test over the eight corners until 11.66
+static struct {
+    unsigned tests, exact;
+} reach_counts[2];  // scene and course plan (another thread): tests, and those too close to call
 
 void world_cull_watch(bool every_scene, bool depth, unsigned frame)
 {
@@ -241,6 +246,104 @@ static bool classify_clear(const float box[2][3], const Frustum *frustum, bool f
     return true;
 }
 
+// What the least and the greatest value of a linear function over the box say for certain, one bit each (box_signs).
+enum {
+    LEAST_ABOVE = 8, GREATEST_BELOW = 4, LEAST_BELOW = 2, GREATEST_ABOVE = 1,  // above and below zero
+};
+#define MINUS(plane) ((plane) * 8 + 4)  // value of the plane minus depth, planes 0 to 2
+#define PLUS(plane) ((plane) * 8)       // value of the plane plus depth, planes 0 and 1
+#define DEPTH 24                        // the depth itself
+
+// Bits of the six functions the test depends on; a bit is set only if the rounding of this code and of the original cannot change it.
+static inline uint32_t box_signs(const float box[2][3], const Frustum *frustum)
+{
+    const float32x4_t low = vcombine_f32(vld1_f32(&box[0][0]), vld1_dup_f32(&box[0][2]));
+    const float32x4_t high = vcombine_f32(vld1_f32(&box[1][0]), vld1_dup_f32(&box[1][2]));
+    // Twice the middle and twice the half width of the box, so all values here are twice the real ones.
+    const float32x4_t middle = vaddq_f32(low, high), width = vsubq_f32(high, low), size = vaddq_f32(vabsq_f32(low), vabsq_f32(high));
+    const float32x4_t offset = vld1q_f32(frustum->translation), offset_depth = vdupq_lane_f32(vget_high_f32(offset), 1);
+    float32x4_t minus = vsubq_f32(offset, offset_depth), plus = vaddq_f32(offset, offset_depth);
+    float32x4_t bound = vaddq_f32(vabsq_f32(offset), vabsq_f32(offset_depth));
+    minus = vaddq_f32(minus, minus);
+    plus = vaddq_f32(plus, plus);
+    bound = vaddq_f32(vaddq_f32(bound, bound), vdupq_n_f32(0x1p-71f));  // the last part: what flushed denormals can add
+    float32x4_t minus_reach = vdupq_n_f32(0), plus_reach = vdupq_n_f32(0);
+    #define AXIS(axis, half, lane) do { \
+        const float32x4_t row = vld1q_f32(frustum->coefficients[axis]), depth = vdupq_lane_f32(vget_high_f32(row), 1); \
+        const float32x4_t row_minus = vsubq_f32(row, depth), row_plus = vaddq_f32(row, depth); \
+        minus = vmlaq_lane_f32(minus, row_minus, half(middle), lane); \
+        plus = vmlaq_lane_f32(plus, row_plus, half(middle), lane); \
+        minus_reach = vmlaq_lane_f32(minus_reach, vabsq_f32(row_minus), half(width), lane); \
+        plus_reach = vmlaq_lane_f32(plus_reach, vabsq_f32(row_plus), half(width), lane); \
+        bound = vmlaq_lane_f32(bound, vaddq_f32(vabsq_f32(row), vabsq_f32(depth)), half(size), lane); \
+    } while (0)
+    AXIS(0, vget_low_f32, 0);
+    AXIS(1, vget_low_f32, 1);
+    AXIS(2, vget_high_f32, 0);
+    #undef AXIS
+    // Least value = middle - reach, greatest = middle + reach. The rounding errors here and in classify are below 21 * 2^-24 * bound.
+    const float32x4_t error = vmulq_n_f32(bound, 0x1p-19f);
+    #define SIGN(value) vreinterpretq_u32_f32(value)
+    #define SIGNS(middle, reach) vsriq_n_u32( \
+        vsriq_n_u32(SIGN(vsubq_f32(vaddq_f32(reach, error), middle)), SIGN(vaddq_f32(vaddq_f32(reach, error), middle)), 1), \
+        vsriq_n_u32(SIGN(vaddq_f32(vsubq_f32(error, reach), middle)), SIGN(vsubq_f32(vsubq_f32(error, reach), middle)), 1), 2)
+    const uint32x4_t signs = vsriq_n_u32(SIGNS(minus, minus_reach), SIGNS(plus, plus_reach), 4);
+    #undef SIGNS
+    #undef SIGN
+    // The top byte of each lane into one word. A box with low above high says nothing: the original has its own answer.
+    const uint16x4_t half = vshrn_n_u32(signs, 16);
+    const uint32x2_t bytes = vreinterpret_u32_u8(vshrn_n_u16(vcombine_u16(half, half), 8));
+    const uint32x4_t turned = neon_above(low, high);
+    const uint32x2_t any = vorr_u32(vget_low_u32(turned), vget_high_u32(turned));
+    return vget_lane_u32(vbic_u32(bytes, vpmax_u32(any, any)), 0);
+}
+
+// 11.67: the answer of classify from the nearest and the farthest point of the box instead of its eight corners. Against the depth d
+// of the same corner, a corner is above plane 0 or 1 if v - d and v + d are positive, below if both are negative, and it is below
+// plane 2 if d <= 0, otherwise above if v - d is positive. All of these are linear in the corner, so "all corners" is a question to
+// the least or the greatest value over the box. False: too close to call, classify decides. Not inlined, so that
+// tools/auswertung/kasten-pruefstand.sh finds what GCC made of it.
+static __attribute__((noinline)) bool classify_reach(const float box[2][3], const Frustum *frustum, bool full, unsigned *visibility)
+{
+    const uint32_t signs = box_signs(box, frustum);
+    const uint32_t both = signs & signs >> 4, either = signs | signs >> 4;  // of v - d and v + d, in the bits PLUS
+    const uint32_t sides = 1u << PLUS(0) | 1u << PLUS(1);
+    #define HAS(place, what) (signs & (uint32_t)(what) << (place))
+    // Rejected: all eight corners on the same side of one plane.
+    if ((both & sides * (LEAST_ABOVE | GREATEST_BELOW)) || HAS(DEPTH, GREATEST_BELOW)
+        || (HAS(DEPTH, LEAST_ABOVE) && HAS(MINUS(2), LEAST_ABOVE))) {
+        *visibility = 0;
+        return true;
+    }
+    // Certainly not: a corner that is not above and one that is not below, for each plane.
+    const uint32_t mixed = sides * (LEAST_BELOW | GREATEST_ABOVE);
+    if ((either & mixed) != mixed || !HAS(DEPTH, GREATEST_ABOVE) || !(HAS(DEPTH, LEAST_BELOW) || HAS(MINUS(2), LEAST_BELOW))) return false;
+    if (!full || HAS(DEPTH, LEAST_BELOW)) {
+        *visibility = 1;
+        return true;
+    }
+    if (!HAS(DEPTH, LEAST_ABOVE)) return false;
+    // The depth is positive everywhere: inside if no v is above d and none is below -d.
+    const uint32_t inside = (uint32_t)GREATEST_BELOW << MINUS(0) | (uint32_t)GREATEST_BELOW << MINUS(1)
+        | (uint32_t)GREATEST_BELOW << MINUS(2) | (uint32_t)LEAST_ABOVE << PLUS(0) | (uint32_t)LEAST_ABOVE << PLUS(1);
+    const uint32_t outside = (uint32_t)GREATEST_ABOVE << MINUS(0) | (uint32_t)GREATEST_ABOVE << MINUS(1)
+        | (uint32_t)GREATEST_ABOVE << MINUS(2) | (uint32_t)LEAST_BELOW << PLUS(0) | (uint32_t)LEAST_BELOW << PLUS(1);
+    if ((signs & inside) == inside) *visibility = 2;
+    else if (signs & outside) *visibility = 1;
+    else return false;
+    return true;
+    #undef HAS
+}
+
+static inline bool classify_fast(const float box[2][3], const Frustum *frustum, bool full, unsigned *visibility, bool plan)
+{
+    if (__builtin_expect(corners_old, false)) return classify_clear(box, frustum, full, visibility);
+    ++reach_counts[plan].tests;
+    if (__builtin_expect(classify_reach(box, frustum, full, visibility), true)) return true;
+    ++reach_counts[plan].exact;
+    return false;
+}
+
 static CullResult classify(const float box[2][3], const Frustum *frustum, bool full, uint32_t eax, uint16_t status)
 {
     uint16_t comparison;
@@ -324,7 +427,7 @@ bool world_cull_snapshot(uc_engine *uc, WorldCullFrustum *frustum)
 unsigned world_cull_group_visibility(const WorldCullFrustum *frustum, const float box[2][3], bool group)
 {
     unsigned visibility;
-    if (clear_checked == 4096 && classify_clear(box, frustum, group, &visibility)) return visibility;
+    if (clear_checked == 4096 && classify_fast(box, frustum, group, &visibility, true)) return visibility;
     return classify(box, frustum, group, 0, 0).eax & UINT32_C(0xffff);
 }
 
@@ -510,33 +613,30 @@ void world_cull_preview_report(FILE *log)
     }
 }
 
-bool world_cull_recompiled(uc_engine *uc, const uint32_t args[3], uint32_t *eax, uint16_t *status)
+// Whether this site is decided here at all: the view limit needs a view, everything else a passed check.
+static inline bool site_native(const CullPath *path)
 {
-    WORKER_SCOPE(WORKER_IN_CULL);
-    if (args[0] != CULL_GROUP_RETURN && args[0] != CULL_MESH_RETURN) {
-        return false;
-    }
-    const unsigned site = args[0] == CULL_MESH_RETURN;
+    return path->active && !path->failed;
+}
+
+// False: the original decides. *eax and *status as the original leaves them, except the status where one comparison settles it.
+static bool decide(uint32_t address, const float box[2][3], const Frustum *frustum, unsigned site, bool full, uint64_t start,
+    uint32_t *eax, uint16_t *status)
+{
     CullPath *path = &paths[site];
-    const bool use_native = path->active && !path->failed;
-    if (!view.active && !use_native) return false;
-    const uint64_t start = use_native && measuring ? sceKernelGetSystemTimeWide() : 0;
-    float box[2][3];
-    Frustum frustum;
-    if (!read_cull(uc, args[1], box, &frustum)) return false;
-    if (beyond_view(box, &frustum, site, args[1])) {
+    if (beyond_view(box, frustum, site, address)) {
         *eax = 0;
         return true;
     }
-    if (!use_native) {
+    if (!site_native(path)) {
         ++view.unchecked;
         return false;
     }
     unsigned visibility;
-    if (classify_clear(box, &frustum, args[2] != 0, &visibility)) {
+    if (classify_fast(box, frustum, full, &visibility, false)) {
         // The first 4096 answers are compared with the exact ones.
         if (clear_checked < 4096 && !clear_failed) {
-            const CullResult exact = classify(box, &frustum, args[2] != 0, *eax, *status);
+            const CullResult exact = classify(box, frustum, full, *eax, *status);
             clear_failed = (exact.eax & UINT32_C(0xffff)) != visibility;
             if (clear_failed || ++clear_checked == 4096)
                 fprintf(report, "world_cull_clear_verify=%s checked=%u exact=%u clear=%u\n", clear_failed ? "FAIL" : "PASS", clear_checked,
@@ -550,11 +650,44 @@ bool world_cull_recompiled(uc_engine *uc, const uint32_t args[3], uint32_t *eax,
             return true;
         }
     }
-    const CullResult result = classify(box, &frustum, args[2] != 0, *eax, *status);
+    const CullResult result = classify(box, frustum, full, *eax, *status);
     *eax = result.eax;
     *status = result.status;
     ++path->native;
     if (start) path->native_us += sceKernelGetSystemTimeWide() - start;
+    return true;
+}
+
+bool world_cull_recompiled(uc_engine *uc, const uint32_t args[3], uint32_t *eax, uint16_t *status)
+{
+    WORKER_SCOPE(WORKER_IN_CULL);
+    if (args[0] != CULL_GROUP_RETURN && args[0] != CULL_MESH_RETURN) {
+        return false;
+    }
+    const unsigned site = args[0] == CULL_MESH_RETURN;
+    const bool use_native = site_native(&paths[site]);
+    if (!view.active && !use_native) return false;
+    const uint64_t start = use_native && measuring ? sceKernelGetSystemTimeWide() : 0;
+    float box[2][3];
+    Frustum frustum;
+    return read_cull(uc, args[1], box, &frustum) && decide(args[1], box, &frustum, site, args[2] != 0, start, eax, status);
+}
+
+bool world_cull_frustum_valid(const WorldCullFrustum *frustum)
+{
+    return valid_frustum(frustum);
+}
+
+bool world_cull_walk(uint32_t address, const float box[2][3], const WorldCullFrustum *frustum, bool group, unsigned *visibility)
+{
+    WORKER_SCOPE(WORKER_IN_CULL);
+    const bool use_native = site_native(&paths[!group]);
+    if ((!view.active && !use_native) || !valid_floats(box[0], 3) || !valid_floats(box[1], 3)) return false;
+    const uint64_t start = use_native && measuring ? sceKernelGetSystemTimeWide() : 0;
+    uint32_t eax = 0;
+    uint16_t status = 0;
+    if (!decide(address, box, frustum, !group, group, start, &eax, &status)) return false;
+    *visibility = eax & UINT32_C(0xffff);
     return true;
 }
 #endif
@@ -684,6 +817,8 @@ bool world_cull_install(uc_engine *uc, FILE *log, ClipImage mapped_image)
 {
     report = log;
     image = mapped_image;
+    corners_old = sceIoRemove("ux0:/data/SW_RACER/cull-corners-old.txt") >= 0;
+    fprintf(log, "world_cull_test=%s\n", corners_old ? "corners" : "reach");
     const uint8_t displaced[] = {0x8b, 0x4c, 0x24, 0x04, 0x83, 0xec, 0x7c};
     uint8_t original[sizeof(displaced)], jump[] = {0xe9, 0, 0, 0, 0, 0x90, 0x90};
     uint8_t gate[] = {0x9c, 0x80, 0x3d, 0, 0, 0, 0, 0, 0x75, 13, 0x9d,
@@ -708,6 +843,13 @@ bool world_cull_install(uc_engine *uc, FILE *log, ClipImage mapped_image)
         && uc_hook_add(uc, &hook, UC_HOOK_CODE, on_return, NULL, CULL_GROUP_RETURN, CULL_GROUP_RETURN) == UC_ERR_OK
         && uc_hook_add(uc, &hook, UC_HOOK_CODE, on_return, NULL, CULL_MESH_RETURN, CULL_MESH_RETURN) == UC_ERR_OK;
     return cull_installed;
+}
+
+// 11.67: how often the test over nearest and farthest point decided, since the start, and how often it was too close to call.
+void world_cull_report(void)
+{
+    fprintf(report, "world_cull_reach scene_tests=%u scene_exact=%u plan_tests=%u plan_exact=%u\n", reach_counts[0].tests,
+        reach_counts[0].exact, reach_counts[1].tests, reach_counts[1].exact);
 }
 
 void world_cull_race_start(void)

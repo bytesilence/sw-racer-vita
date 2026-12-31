@@ -26,5 +26,7 @@ void wide_view_hud_install(uc_engine *uc, bool distribute, bool top_edge, FILE *
 typedef enum { WIDE_HUD_GAME, WIDE_HUD_WORKER, WIDE_HUD_CONTEXTS } WideHudContext;
 void wide_view_hud_faces_begin(WideHudContext context);
 void wide_view_hud_faces_end(WideHudContext context);
+// Vor der Ausgabe einer Liste mitten im Bild (volle Liste), face: eine Fläche darin. Außerhalb von begin und end ohne Wirkung.
+void wide_view_hud_faces_drawing(WideHudContext context, uint32_t face);
 
 #endif

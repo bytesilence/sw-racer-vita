@@ -277,6 +277,25 @@ extern uint32_t race_native_loop_budget, race_native_call_depth;
 #define NX_DEPTH_EXIT() ((void)0)
 #endif
 
+// 11.59 (port): a load converts all meshes in a pass that does not draw. The converted mesh starts with white vertex colours; the base
+// colour of its material (all parts without a texture have one) only came with the first draw of its group by the game. Resident meshes
+// replace that draw: a pod part the game never drew stayed white, on the picture the plain light of the scene (Teemto's engines, 28
+// December). Now the pass applies the colours at once, with the game's own function (generate_native_functions.py GAME_CHANGES). The game
+// computes the same again at every draw. Off with marker base-colors-late, and in the difftest, where nobody sets the variable.
+#if RACE_NATIVE_SHADOW
+static inline bool nx_base_colors(uint32_t color_flags) { (void)color_flags; return false; }
+#else
+extern bool race_base_colors;
+extern unsigned race_base_counts[2];  // meshes the pass converted, those with a base colour (race_native.h)
+static inline bool nx_base_colors(uint32_t color_flags)
+{
+    if (!race_base_colors) return false;
+    ++race_base_counts[0];
+    race_base_counts[1] += color_flags != 0;
+    return color_flags != 0;
+}
+#endif
+
 // The x87 stack: values this function pushed are nx_s[0 .. nx_k-1] (st0 is
 // the last), the rest is the caller's stack in g. nx_k changes by constants, so
 // the compiler knows it at each instruction and keeps the values in registers.

@@ -377,7 +377,7 @@ typedef struct {
 } Loop;
 
 // The emulator calls the hooks at this address again. Those that let the game go on there only count or read (stop_for_tick,
-// hud_frame_enter, on_race_voice).
+// hud_frame_enter, on_race_voice); old menu texts are taken out by the first call only (menu_text_outdated).
 static LoopResult hand_back(const Loop *loop, BackReason reason)
 {
     ++stats.handbacks;

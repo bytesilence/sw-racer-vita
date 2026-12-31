@@ -19,8 +19,10 @@
 #include <psp2/io/stat.h>
 #endif
 #if VITA_GOG_RACE_PLAY || VITA_GOG_HUD_CAPTURE
+#include "movie_start.h"
 #include "race_drive.h"
 #include "race_tick.h"
+#include "texture_watch.h"
 #endif
 
 #include <malloc.h>
@@ -450,6 +452,12 @@ bool win32_draw_setup(uc_engine *uc, Win32Draw *draw)
     if (modulate_vertex_alpha) fputs("modulate_vertex_alpha=on\n", draw->log);
     draw->fill_at_once = sceIoRemove("ux0:/data/SW_RACER/backbuffer-fill-old.txt") >= 0;
     if (draw->fill_at_once) fputs("backbuffer_fill=at_once\n", draw->log);
+    draw->fill_keeps_frame = sceIoRemove("ux0:/data/SW_RACER/fill-keeps-frame.txt") >= 0;
+    if (draw->fill_keeps_frame) fputs("backbuffer_fill=keeps_frame\n", draw->log);
+#if VITA_GOG_RACE_PLAY
+    draw->menu_clear_off = sceIoRemove("ux0:/data/SW_RACER/menu-clear-off.txt") >= 0;
+    if (draw->menu_clear_off) fputs("menu_clear=off\n", draw->log);
+#endif
     draw->depth_linear = draw->depth_mode == DEPTH_SPARSE;
     const bool same_frame = sceIoRemove("ux0:/data/SW_RACER/depth-same-frame.txt") >= 0;
     if (gog_isolated_saves) {
@@ -848,6 +856,9 @@ static uint32_t release_surface(uc_engine *uc, Win32Draw *draw, unsigned index)
         if (surface->attached < WIN32_DRAW_SURFACE_COUNT) {
             release_surface(uc, draw, surface->attached);
         }
+#if VITA_GOG_RACE_PLAY
+        if (surface->caps & DDSCAPS_ALLOCONLOAD) texture_watch_released();
+#endif
         draw->buffers[surface->buffer] = (Win32DrawBuffer){0};
         surface_slots_give(draw->slots, surface->buffer);
         slot_set_change(&draw->used_surfaces, index, false);
@@ -969,6 +980,9 @@ void win32_draw_close(Win32Draw *draw)
 #endif
     fprintf(draw->log, "surface_lifetime live=%u peak=%u capacity=%u material_borrows=%u\n",
         draw->live_surfaces, draw->peak_surfaces, WIN32_DRAW_SURFACE_COUNT, draw->material_surface_borrows);
+#if VITA_GOG_RACE_PLAY
+    fprintf(draw->log, "course_textures_edited_later=%u\n", draw->early_edits);
+#endif
     const unsigned retained_events = surface_events < SURFACE_HISTORY ? surface_events : SURFACE_HISTORY;
     for (unsigned i = surface_events - retained_events; i < surface_events; ++i) {
         const unsigned slot = i % SURFACE_HISTORY;
@@ -1011,6 +1025,10 @@ static uint32_t create_single_surface(uc_engine *uc, Win32Draw *draw, uint32_t o
     return ok;
 }
 
+#if VITA_GOG_RACE_PLAY
+static uint64_t texture_began;  // 11.83: the last CreateSurface of a texture, the first step of 0x48aa80 (texture_watch.c)
+#endif
+
 static uint32_t create_surface(uc_engine *uc, Win32Draw *draw, const Win32DrawDevice *device, const uint32_t *args)
 {
     uint32_t desc[SURFACE_DESC_BYTES / 4];
@@ -1032,6 +1050,9 @@ static uint32_t create_surface(uc_engine *uc, Win32Draw *draw, const Win32DrawDe
             || desc[2] == 0 || desc[3] == 0 || desc[2] > MAX_TEXTURE_WIDTH || desc[3] > MAX_TEXTURE_WIDTH) {
             return invalid_argument;
         }
+#if VITA_GOG_RACE_PLAY
+        texture_began = sceKernelGetSystemTimeWide();
+#endif
         for (unsigned format = PIXEL_RGB565; format < PIXEL_DEPTH16; ++format) {
             if (memcmp(desc + 18, pixel_formats[format], sizeof(pixel_formats[format])) == 0) {
                 return create_single_surface(uc, draw, args[2], desc[26], desc[3], desc[2], format);
@@ -1136,6 +1157,42 @@ static void *buffer_pixels(Win32Draw *draw, unsigned index)
     return buffer->pixels;
 }
 
+// 11.64 (Punkt 70): a 3D picture is drawn into the back buffer. Filled whole after that, it is gone, and the flip shows the colour. The
+// game does so before every film (Window_PlayCinematic 4252a0: fill, flip, fill): at the start the first menu picture is drawn, but its
+// flip is left out (50b5cc) and the fill covers it. Until 11.63 the port still held it ready and showed it for a moment before the
+// first film. The colour of the next picture has to be cleared again as well. Marker fill-keeps-frame: as until 11.63.
+static void cover_frame(Win32Draw *draw, const Win32DrawSurface *surface)
+{
+    const unsigned index = (unsigned)(surface - draw->surfaces);
+    if (draw->fill_keeps_frame) return;
+#if VITA_GOG_RACE_PLAY
+    if (draw->deferred_flip.active) return;  // CPU2 is drawing the picture of the coming flip
+#endif
+    for (unsigned i = 0; i < WIN32_D3D_DEVICE_COUNT; ++i) {
+        Win32Device3 *const device = &draw->d3d_devices[i];
+        if (!device->references || device->surface != index || !device->frame_ready || device->scene_open) continue;
+        device->frame_ready = false;
+#if VITA_GOG_RACE_PLAY
+        device->race_color_frame = 0;
+#endif
+        if (!draw->frames_covered++) fputs("backbuffer_fill_covers_frame=first\n", draw->log);
+    }
+}
+
+#if VITA_GOG_RACE_PLAY
+// 11.94 (point 85): the 3D picture has its own colours on the GPU, and the fill has to clear them too. Until 11.93 only the race did so
+// (race_drive_backbuffer_color); in the menus a hole in the scene, as between the walls and the ceiling of the hangar, showed what
+// earlier pictures had left there. First scene of a picture outside the race: true if the game has filled its back buffer for it.
+static bool begin_menu_color(Win32Draw *draw, const Win32Device3 *device, unsigned frame, uint32_t *rgb)
+{
+    if (!draw->scene_fill_due || draw->menu_clear_off || draw->scene_fill_surface != device->surface || device->frame_ready
+        || device->race_color_frame == frame) return false;
+    *rgb = draw->scene_fill_rgb;
+    if (!draw->menu_color_clears++) fprintf(draw->log, "menu_color_begin gpu_frame=%u rgb=%06" PRIx32 "\n", frame, *rgb);
+    return true;
+}
+#endif
+
 static uint32_t fill_surface(uc_engine *uc, Win32Draw *draw, Win32DrawSurface *surface, const uint32_t *args)
 {
     uint32_t effects[BLT_EFFECT_BYTES / 4];
@@ -1161,6 +1218,15 @@ static uint32_t fill_surface(uc_engine *uc, Win32Draw *draw, Win32DrawSurface *s
         for (int32_t y = rect.top; y < rect.bottom; ++y)
             fill_pixels(pixels + y * surface->width + rect.left, rect.right - rect.left, color);
     }
+    if (whole && fill == DDBLT_COLORFILL) cover_frame(draw, surface);
+#if VITA_GOG_RACE_PLAY
+    if (whole && fill == DDBLT_COLORFILL && (surface->caps & DDSCAPS_BACKBUFFER) && surface->format == PIXEL_RGB565) {
+        const unsigned red = color >> 11, green = color >> 5 & 63, blue = color & 31;
+        draw->scene_fill_rgb = (red << 3 | red >> 2) << 16 | (green << 2 | green >> 4) << 8 | (blue << 3 | blue >> 2);
+        draw->scene_fill_surface = (unsigned)(surface - draw->surfaces);
+        draw->scene_fill_due = true;
+    }
+#endif
     surface->dirty = true;
 #if VITA_GOG_RACE_PLAY
     surface->boonta_texture = 0;
@@ -1220,6 +1286,9 @@ bool win32_draw_deferred_flip_begin(uc_engine *uc, Win32Draw *draw)
 
 void win32_draw_deferred_flip_commit(Win32Draw *draw)
 {
+    // 11.98: only now CPU2 has taken the picture and clears it (clear_color). Every menu picture is offered to it as well and comes back
+    // to CPU1; until 11.97 the offer alone used up the fill, so begin_menu_color never saw it.
+    draw->scene_fill_due = false;
     const unsigned frame = draw->deferred_flip.frame;
     VitaDepthFrame *depth = &draw->depth_frames[frame % 2];
     const VitaGraphicsTarget *target = &draw->d3d_devices[draw->deferred_flip.device].target;
@@ -1228,8 +1297,8 @@ void win32_draw_deferred_flip_commit(Win32Draw *draw)
 
 void win32_draw_deferred_flip_report(const Win32Draw *draw)
 {
-    fprintf(draw->log, "backbuffer_fills put_off=%u made_good=%u at_once=%u\n", draw->fills_put_off, draw->fills_made_good,
-        draw->fill_at_once);
+    fprintf(draw->log, "backbuffer_fills put_off=%u made_good=%u at_once=%u covered_frames=%u menu_color_clears=%u\n", draw->fills_put_off,
+        draw->fills_made_good, draw->fill_at_once, draw->frames_covered, draw->menu_color_clears);
     if (!draw->deferred_flip.tried) return;
     fprintf(draw->log, "race_scene_parallel_graphics tried=%u admitted=%u state=%u surfaces=%u target=%u fresh=%u\n",
         draw->deferred_flip.tried, draw->deferred_flip.admitted, draw->deferred_flip.state,
@@ -1308,6 +1377,11 @@ static bool texture_watched(uint32_t texture)
     for (unsigned k = 0; k < watched_textures.count; ++k)
         if (watched_textures.objects[k] == texture) return true;
     return false;
+}
+
+bool win32_draw_texture_watched(uint32_t object)
+{
+    return texture_watched(object);
 }
 
 void win32_draw_watch_textures(const uint32_t *objects, unsigned count)
@@ -1422,6 +1496,7 @@ static uint32_t flip_surface(uc_engine *uc, Win32Draw *draw, Win32DrawSurface *f
     }
     if (ready != NULL) {
 #if VITA_GOG_RACE_PLAY
+        movie_start_before_present();
         const unsigned producer_trace = render_thread_producer_sample();
         if (producer_trace) render_thread_producer_span(producer_trace, PRODUCER_FLIP, 0);
         // Keep the diagnostic capture behind the same ordered depth command as normal play.
@@ -1566,6 +1641,21 @@ static bool present_primary(Win32Draw *draw, const Win32DrawSurface *surface)
     return true;
 }
 
+#if VITA_GOG_RACE_PLAY
+// 11.77: the start films covered the game's own pictures. They are over: show the one the game has on the screen now.
+bool win32_draw_show_primary(Win32Draw *draw)
+{
+    for (unsigned i = 0; i < WIN32_DRAW_SURFACE_COUNT; ++i) {
+        const Win32DrawSurface *const surface = &draw->surfaces[i];
+        if (!surface->references || !(surface->caps & DDSCAPS_PRIMARYSURFACE) || surface->locked) continue;
+        const unsigned before = draw->primary_frames;
+        draw->last_primary_present_us = 0;
+        return present_primary(draw, surface) && draw->primary_frames != before;
+    }
+    return false;
+}
+#endif
+
 static uint32_t copy_surface(uc_engine *uc, Win32Draw *draw, Win32DrawSurface *destination, const uint32_t *args)
 {
     unsigned index = surface_index(args[2]);
@@ -1697,6 +1787,9 @@ static uint32_t query_surface_interface(uc_engine *uc, Win32Draw *draw, unsigned
     }
     const bool borrow = material_return && memcmp(iid, surface_iid, sizeof(iid)) == 0;
     if (borrow) {
+#if VITA_GOG_RACE_PLAY
+        texture_watch_edited();
+#endif
         if (draw->material_surface_borrows++ == 0) {
             fprintf(draw->log, "surface_material_borrow return=%08" PRIx32 " slot=%u generation=%u refs=%u\n",
                 material_return, index, surface->generation, surface->references);
@@ -2134,6 +2227,24 @@ static void sample_world_depth(uc_engine *uc, Win32Draw *draw, const Win32DrawSu
 }
 #endif
 
+static uint32_t load_texture(Win32Draw *draw, Win32DrawSurface *destination, uint32_t address, uint32_t return_to);
+
+#if VITA_GOG_RACE_PLAY
+static void renew_early_copy(Win32Draw *draw, Win32DrawSurface *source, unsigned index, uint32_t return_to)
+{
+    const unsigned copy = source->early_copy - 1;
+    Win32DrawSurface *const target = &draw->surfaces[copy];
+    uint32_t texture;
+    if (!target->references || target->generation != source->early_generation) {
+        source->early_copy = 0;  // released since then; the next copy is made from the new picture anyway
+        return;
+    }
+    ++draw->early_edits;
+    if (load_texture(draw, target, TEXTURE_OBJECTS + index * sizeof(uint32_t), return_to) == ok)
+        win32_draw_world_texture(draw, TEXTURE_OBJECTS + copy * sizeof(uint32_t), &texture);
+}
+#endif
+
 static uint32_t call_surface(uc_engine *uc, Win32Draw *draw, unsigned slot, uint32_t return_to, const uint32_t *args)
 {
     unsigned index = surface_index(args[0]);
@@ -2221,6 +2332,7 @@ static uint32_t call_surface(uc_engine *uc, Win32Draw *draw, unsigned slot, uint
 #if VITA_GOG_RACE_PLAY
         surface->boonta_texture = 0;
         invalidate_texture_origin(draw, surface);
+        if (surface->early_copy) renew_early_copy(draw, surface, index, return_to);
 #endif
         return ok;
     default:
@@ -2383,8 +2495,15 @@ static uint32_t call_texture(uc_engine *uc, Win32Draw *draw, unsigned slot, uint
         return ++surface->references;
     case 2:
         return release_surface(uc, draw, index);
-    case 5:
-        return load_texture(draw, surface, args[1], return_to);
+    case 5: {
+        const uint32_t result = load_texture(draw, surface, args[1], return_to);
+#if VITA_GOG_RACE_PLAY
+        if (result == ok && (surface->caps & DDSCAPS_ALLOCONLOAD))
+            texture_watch_loaded(args[0], (uint32_t)(sceKernelGetSystemTimeWide() - texture_began),
+                surface->width * surface->height * pixel_bytes(surface->format));
+#endif
+        return result;
+    }
     default:
         return invalid_argument;
     }
@@ -2769,6 +2888,17 @@ bool win32_draw_world_texture(Win32Draw *draw, uint32_t object, uint32_t *textur
     return true;
 }
 
+bool win32_draw_early_texture(Win32Draw *draw, uint32_t source, uint32_t copy)
+{
+    const unsigned from = object_index(source, TEXTURE_OBJECTS, WIN32_DRAW_SURFACE_COUNT);
+    const unsigned to = object_index(copy, TEXTURE_OBJECTS, WIN32_DRAW_SURFACE_COUNT);
+    uint32_t texture;
+    if (from >= WIN32_DRAW_SURFACE_COUNT || to >= WIN32_DRAW_SURFACE_COUNT) return false;
+    draw->surfaces[from].early_copy = (uint16_t)(to + 1);  // also if the GPU does not take it now: the copy exists and has to follow
+    draw->surfaces[from].early_generation = draw->surfaces[to].generation;
+    return win32_draw_world_texture(draw, copy, &texture);
+}
+
 bool win32_draw_retained_texture(const Win32Draw *draw, uint32_t object, uint32_t texture)
 {
     if (!object) return texture == 0;
@@ -2785,23 +2915,39 @@ bool win32_draw_retained_opaque(Win32Draw *draw, uint32_t object)
     if (index >= WIN32_DRAW_SURFACE_COUNT) return false;
     Win32DrawSurface *surface = &draw->surfaces[index];
     if (surface->format == VITA_PIXELS_RGB565) return true;
-    if (surface->texture_opacity) return surface->texture_opacity == 1;
+    if (surface->texture_opacity) return surface->texture_opacity == WIN32_TEXTURE_OPAQUE;
     const Win32DrawBuffer *buffer = &draw->buffers[surface->buffer];
     const unsigned count = surface->width * surface->height;
-    bool opaque = true;
+    bool opaque = true, holes = true;  // holes: every pixel is there or not, nothing in between
     if (surface->format == VITA_PIXELS_ARGB8888 && count <= buffer->bytes / 4) {
         const uint32_t *pixels = buffer->pixels;
-        for (unsigned i = 0; opaque && i < count; ++i) opaque = (pixels[i] >> 24) == 255;
+        for (unsigned i = 0; holes && i < count; ++i) {
+            const unsigned alpha = pixels[i] >> 24;
+            opaque &= alpha == 255;
+            holes = !alpha || alpha == 255;
+        }
     } else if ((surface->format == VITA_PIXELS_ARGB1555 || surface->format == VITA_PIXELS_ARGB4444)
             && count <= buffer->bytes / 2) {
         const uint16_t *pixels = buffer->pixels;
         const uint16_t mask = surface->format == VITA_PIXELS_ARGB1555 ? 0x8000 : 0xf000;
-        for (unsigned i = 0; opaque && i < count; ++i) opaque = (pixels[i] & mask) == mask;
+        for (unsigned i = 0; holes && i < count; ++i) {
+            const unsigned alpha = pixels[i] & mask;
+            opaque &= alpha == mask;
+            holes = !alpha || alpha == mask;
+        }
     } else {
-        opaque = false;
+        opaque = holes = false;
     }
-    surface->texture_opacity = opaque ? 1 : 2;
-    return opaque;
+    surface->texture_opacity = !holes ? WIN32_TEXTURE_GRADED : opaque ? WIN32_TEXTURE_OPAQUE : WIN32_TEXTURE_HOLES;
+    return surface->texture_opacity == WIN32_TEXTURE_OPAQUE;
+}
+
+// 12.03: every pixel of the texture is opaque or not there at all.
+bool win32_draw_retained_cutout(Win32Draw *draw, uint32_t object)
+{
+    if (win32_draw_retained_opaque(draw, object)) return true;
+    const unsigned index = object_index(object, TEXTURE_OBJECTS, WIN32_DRAW_SURFACE_COUNT);
+    return index < WIN32_DRAW_SURFACE_COUNT && draw->surfaces[index].texture_opacity == WIN32_TEXTURE_HOLES;
 }
 #endif
 
@@ -3149,6 +3295,16 @@ static uint32_t draw_triangles(uc_engine *uc, Win32Draw *draw, Win32Device3 *dev
         if (soften_watched) state.texture_blend = 9;
         if (watched_depth_off) state.depth_write = false;
     }
+#if VITA_GOG_WORLD_CULL
+    if (state.blend && state.depth_write && world_renderer_plume_texture(device->texture)) {
+        state.depth_write = world_renderer_plume_depth();
+        state.plume = race_drive_before_start();
+        unsigned opacity = 0;
+        for (unsigned i = 0; vertex_data && i < vertices; ++i)
+            if (vertex_data[i].diffuse >> 24 > opacity) opacity = vertex_data[i].diffuse >> 24;
+        world_renderer_note_plume(opacity, state.plume);
+    }
+#endif
     if (log_watched && watched_textures.count && device->texture && vertex_data) watch_texture_draw(draw, device, &state, vertex_data, vertices);
 #endif
 #if VITA_GOG_HUD_CAPTURE
@@ -3293,6 +3449,9 @@ static uint32_t call_d3d_device(uc_engine *uc, Win32Draw *draw, unsigned slot, u
     case 8:
         return enum_d3d_textures(uc, args, callback);
     case 9:
+#if VITA_GOG_RACE_PLAY
+        movie_start_before_scene();
+#endif
         if (device->scene_open || !device->viewport_current
             || !vita_graphics_target_begin(&device->target, MODE_WIDTH, MODE_HEIGHT)) {
             return invalid_argument;
@@ -3303,15 +3462,17 @@ static uint32_t call_d3d_device(uc_engine *uc, Win32Draw *draw, unsigned slot, u
         const bool deferred = deferred_flip_target(draw, device);
         const unsigned next_color_frame = deferred ? draw->deferred_flip.frame : draw->gpu_frames + 1;
         uint32_t rgb = deferred ? draw->deferred_flip.color : 0;
-        const bool clear_color = deferred
+        const bool race_color = deferred
             ? draw->deferred_flip.clear_color && device->race_color_frame != next_color_frame
             : !device->frame_ready && device->race_color_frame != next_color_frame
                 && (draw->surfaces[device->surface].caps & DDSCAPS_BACKBUFFER)
                 && race_drive_backbuffer_color(uc, &rgb);
+        const bool clear_color = race_color || (!deferred && begin_menu_color(draw, device, next_color_frame, &rgb));
+        if (!deferred) draw->scene_fill_due = false;
         if (clear_color) {
             if (!vita_graphics_clear_race_color(&device->target, rgb)) return invalid_argument;
             device->race_color_frame = next_color_frame;
-            if (++device->race_color_clears <= 2) {
+            if (race_color && ++device->race_color_clears <= 2) {
                 fprintf(draw->log, "race_color_begin load=%u gpu_frame=%u rgb=%06" PRIx32 " fbo=%u\n",
                     race_drive_load_count(), next_color_frame, rgb, device->target.framebuffer);
             }

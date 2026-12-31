@@ -10,9 +10,17 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+extern bool gog_diagnostics;  // main.c, gog_start.h
 extern bool stat_clock_on;  // gog_start.c, set from the marker timer-stats (race_drive.c)
 
 static inline uint64_t stat_clock(void)
 {
     return __builtin_expect(stat_clock_on, 0) ? sceKernelGetSystemTimeWide() : 0;
+}
+
+// 11.87: for clocks that run once or a few times per picture (about 50 on CPU2, 0.1 ms): in test runs and with log-full, otherwise 0. The
+// difference of two of them is 0 then.
+static inline uint64_t diagnostic_clock(void)
+{
+    return __builtin_expect(gog_diagnostics, 0) ? sceKernelGetSystemTimeWide() : 0;
 }

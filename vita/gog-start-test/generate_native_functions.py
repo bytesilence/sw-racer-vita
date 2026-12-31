@@ -154,7 +154,7 @@ REVIEWED_SPECIAL = {
     0x00492440: "model_light_pc, only used inside run_mesh_setup (race_tick.c)",
     0x0044ED80: "spline fast path with the same result (spline_matrix_live.c, race_drive.c checks)",
     0x0044EEA6: "spline fast path return (spline_matrix_live.c)",
-    0x00480170: "HUD_SPLINE_SAMPLE, HUD region with marker race-hud-spline only; integration skips it then",
+    0x00480170: "HUD_SPLINE_SAMPLE, the same points from minimap_points.c (race_tick.c run_minimap_points)",
 }
 
 # CPU2 only (point 11, 09.80): the scene functions run through instead of handing the rest of the function to the old path at every
@@ -211,6 +211,14 @@ WORKER_INLINE = {0x0044C440, 0x0044C4C0}
 GAME_CHANGES = (
     # Opponents on the minimap red instead of yellow: green 255 -> 0 for dot type 2 (0x0044ff30).
     (0x0044FF30, "push32(c, 0xFFu); /* 0045004f push 0xff */", "push32(c, 0x0u); /* 0045004f push 0 (port: red opponents) */"),
+    # 11.59: the base colour of a mesh right after its conversion in the pass that does not draw, as at its first draw (0x0044ce26 to
+    # 0x0044ce37); see nx_base_colors in native_runtime.h. Nothing below 0x0044d181 reads eax, ecx, edx or the flags before writing them.
+    (0x0044CEB0, "wr32((c->edi + 0x00000030u), c->esi); /* 0044d181 mov dword ptr [edi + 0x30], esi */",
+     "wr32((c->edi + 0x00000030u), c->esi); /* 0044d181 mov dword ptr [edi + 0x30], esi */\n"
+     "    if (nx_base_colors(rd8(c->esi + 0x88u))) { /* port: rdModel3Mesh_ApplySwrModelColors(converted, model mesh) */\n"
+     "        push32(c, c->edi); push32(c, c->esi); push32(c, 0x0044D184u); NX_CALL(00432B80);\n"
+     "        c->esp += 8;\n"
+     "    }"),
 )
 # 11.40: what CPU2 starts from: HUD (all viewports), scene, face lists. Their call trees and WORKER_ENTRIES make up its variant.
 WORKER_ROOTS = {0x00483CB0, 0x0044DB70, 0x0048DCE0, 0x0048DD80, 0x0048DF30}
@@ -228,6 +236,8 @@ YIELDING = ("NX_LEAVE(", "NX_OLD_CALL(", "NX_ICALL(", "NX_SITE_PLAIN(", "NX_SITE
 BRIDGED = {
     0x004439F0: "MeshIterateOverCollisionFaces: collision_live.c collision_tick_prepare/apply",
     0x0044ED80: "swrSpline_EvaluateToMatrix: spline_matrix_live.c spline_matrix_recompiled",
+    0x00444BF0: "swrModel_CollideNodeRecursiveRay: tree_walk.c",
+    0x004440E0: "swrModel_CollideNodeRecursive: tree_walk.c",
 }
 
 # 11.38: written by hand, the translator has no backward string scan (std; repne scasb). Same registers and stack writes as the original.
@@ -1102,6 +1112,7 @@ def main():
                 if texts[entry].count(line) != 1:
                     raise SystemExit(f"game change: {texts[entry].count(line)} places for {line}")
                 texts[entry] = texts[entry].replace(line, changed)
+                functions[entry].calls |= {int(target, 16) for target in re.findall(r"NX_CALL\((\w+)\)", changed)}
         code.append(texts[entry] if entry in worker else "#if !RACE_NATIVE_WORKER\n" + texts[entry] + "\n#endif")
         instructions += len(functions[entry].insns)
     # A function may hand over to the old path if it does so itself or calls one that may.

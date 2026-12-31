@@ -17,7 +17,7 @@ typedef struct {
     VitaAudioBuffer *buffer;
     uint32_t position, fraction, step;
     unsigned rate, channels, refs, render_mode;
-    bool playing, loop, streaming, spatial;
+    bool playing, loop, streaming, spatial, film;
     float pitch, gain, pan_left, pan_right, distance_scale, min_distance, max_distance;
     float location[3];
     int previous_left, previous_right;
@@ -37,6 +37,9 @@ bool vita_audio_available(void);
 void vita_audio_lock(void);
 void vita_audio_unlock(void);
 void vita_audio_wake(void);
+// 11.77: on: only voices with `film` are mixed, all others wait where they are. Off: only the others, and the mixer is woken.
+void vita_audio_films_only(bool on);
+void vita_audio_keep(void);  // vita_audio_close leaves voices and mutex alone: a thread that hangs may still come back to them
 void vita_audio_drop_buffer(VitaAudioBuffer *buffer);
 bool vita_audio_bind_music(VitaAudioVoice *voice, const char *path);
 void vita_audio_release_music(VitaAudioVoice *voice);

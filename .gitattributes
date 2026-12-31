@@ -1,5 +1,7 @@
 # Keep LF line endings on every system: the build scripts run in Linux, WSL or macOS shells.
 * text=auto eol=lf
+# The start file for Windows keeps its CRLF line endings.
+*.cmd -text
 *.gcda binary
 release/psvshell/* binary
 release/artwork/* binary

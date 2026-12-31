@@ -13,6 +13,7 @@
 #if VITA_GOG_RACE_PLAY
 #include <psp2/kernel/threadmgr.h>
 #endif
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -268,8 +269,26 @@ static unsigned capture_start, capture_count;
 static bool capture_ready, capture_overflow;
 static bool stick_live_only;  // marker menu-stick-live, see stick_push
 
+// 11.88: until the game shows the first picture of its menu, no button reaches it. Until then a press belongs to the start films or to the
+// screen of the loading; the menu took it with its first picture and opened the player list. A button that is still down then counts again
+// once it has been released. Films beside the loading, after it or none: the first picture comes after all of that. Scripted pads of tests
+// do not pass here, and the films read the pad themselves (movie_player.c). Marker start-buttons-old: as until 11.87.
+static atomic_bool menu_shown;
+static atomic_uint down_at_menu;  // buttons down at the first picture and not released since
+
+static void hold_back_buttons(SceCtrlData *pad)
+{
+    if (!atomic_load_explicit(&menu_shown, memory_order_acquire)) {
+        pad->buttons = 0;
+    } else if (atomic_load_explicit(&down_at_menu, memory_order_relaxed)) {
+        const uint32_t still = atomic_fetch_and_explicit(&down_at_menu, pad->buttons, memory_order_relaxed) & pad->buttons;
+        pad->buttons &= ~still;
+    }
+}
+
 int win32_input_capture_start(void)
 {
+    if (sceIoRemove("ux0:/data/SW_RACER/start-buttons-old.txt") >= 0) atomic_store_explicit(&menu_shown, true, memory_order_release);
     stick_live_only = sceIoRemove("ux0:/data/SW_RACER/menu-stick-live.txt") >= 0;
     capture_mutex = sceKernelCreateMutex("RacerKeyboard", 0, 0, NULL);
     return capture_mutex < 0 ? capture_mutex : 0;
@@ -292,6 +311,7 @@ void win32_input_after_finish(bool after_finish)
 
 static void adjust_pad(SceCtrlData *pad)
 {
+    hold_back_buttons(pad);
     text_entry_filter_pad(pad);
     if ((pad->buttons & SCE_CTRL_CROSS) && atomic_load_explicit(&cross_is_throttle, memory_order_relaxed))
         pad->buttons |= VITA_PAD_THRUST;
@@ -403,6 +423,20 @@ void win32_input_drop_presses(Win32Input *input)
         sceKernelUnlockMutex(capture_mutex, 1);
     }
     input->queue_start = input->queue_count = 0;
+}
+
+void win32_input_menu_shown(Win32Input *input, FILE *log)
+{
+    if (atomic_load_explicit(&menu_shown, memory_order_relaxed)) {
+        fputs("start_buttons=old\n", log);
+        return;
+    }
+    SceCtrlData pad;
+    const uint32_t down = sceCtrlPeekBufferPositive(0, &pad, 1) > 0 ? pad.buttons : 0;
+    win32_input_drop_presses(input);  // pushes of the stick
+    atomic_store_explicit(&down_at_menu, down, memory_order_relaxed);
+    atomic_store_explicit(&menu_shown, true, memory_order_release);
+    fprintf(log, "start_buttons=held_back down=%08" PRIx32 "\n", down);
 }
 
 void win32_input_capture(const SceCtrlData *raw)

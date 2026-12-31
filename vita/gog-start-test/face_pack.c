@@ -139,8 +139,101 @@ void pack_face_indices(unsigned first, unsigned count, uint16_t *triangles)
     }
 }
 
-bool pack_face_vertices(const FacePack *face, const PackedVertex *previous, PackedVertex *out,
-    uint16_t *x87_compare)
+#if VITA_GOG_RACE_PLAY
+static bool scalar_only, regular_failed;
+static unsigned regular_faces, exact_faces, regular_checked;
+
+void face_pack_set_scalar(bool enabled)
+{
+    scalar_only = enabled;
+}
+
+void face_pack_vertices_report(FILE *log)
+{
+    fprintf(log, "face_pack_vertices=%s regular=%u exact=%u checked=%u\n", scalar_only ? "scalar" : regular_failed ? "failed" : "regular",
+        regular_faces, exact_faces, regular_checked);
+}
+
+static inline uint32_t float_bits(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+// 11.69: the same vertices for a face as the race draws them: depths between 2^-16 and 2^20, colours from 0 up, everything finite. The
+// scalar way below asks 15 questions per vertex, each one a vcmpe and a wait for its flags; here most of them are one question to the
+// largest value of the face, and the four channels go through together. False: an unusual face, the scalar way decides.
+static bool pack_regular_face(const FacePack *face, const PackedVertex *previous, PackedVertex *out, uint16_t *x87_compare)
+{
+    enum { NEAREST = 0x37800000, FARTHEST = 0x49800000, INFINITE = 0x7f800000, ONE = 0x3f800000, NORMAL = 0x00800000 };
+    const bool fog = (face->flags & FACE_FOG) != 0;
+    const bool colored = face->lighting >= 1 && face->lighting <= 3, biased = face->lighting == 3;
+    const unsigned count = face->count;
+    const uint32_t near = float_bits(face->near_plane), fog_start = float_bits(face->fog_start), fog_end = float_bits(face->fog_end);
+    if (count == 0 || count > FACE_PACK_VERTEX_LIMIT || color_limit || near - NORMAL >= INFINITE - NORMAL) return false;
+    if (fog && (fog_start >= INFINITE || fog_end >= INFINITE || !(fabsf(face->fog_scale) <= 16.0f))) return false;
+    if (((float_bits(face->uv_bias[0]) & INFINITE) == INFINITE) || (float_bits(face->uv_bias[1]) & INFINITE) == INFINITE) return false;
+    float32x4_t bias = vdupq_n_f32(0);
+    if (biased) {
+        // The alpha channel only takes a bias other than 1.0, and the sum stays in double precision; the race has 0 here.
+        const uint32_t alpha = float_bits(face->color_bias[3]);
+        if (alpha != 0 && alpha != ONE) return false;
+        bias = vsetq_lane_f32(0.0f, vld1q_f32(face->color_bias), 3);
+    }
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t plain = vsetq_lane_f32(face->rgba[0][3], one, 3);
+    const float32x4_t whole = vdupq_n_f32(0x1.8p23f);  // rounds to the nearest whole number, which then is the low byte
+    const float32x2_t uv_bias = vld1_f32(face->uv_bias);
+    static const uint8_t argb_order[8] = {4, 2, 0, 6, 4, 2, 0, 6};  // low bytes of blue, green, red, alpha
+    const uint8x8_t order = vld1_u8(argb_order);
+    const uint32x2_t opaque = vdup_n_u32(face->flags & FACE_ALPHA ? 0 : UINT32_C(0xff000000));
+    uint32x4_t largest = vdupq_n_u32(0);
+    uint32x2_t largest_uv = vdup_n_u32(0);
+    uint32_t depth_wrong = 0, known_depth = 0;
+    float known_z = 0, known_w = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const float *const xyz = face->xyz[i];
+        const uint32_t depth = float_bits(xyz[2]);
+        depth_wrong |= depth - NEAREST > FARTHEST - NEAREST;
+        if (depth != known_depth) {
+            const double w = reciprocal(xyz[2]);
+            known_z = depth == near ? 0.0f : (float)(1.0 - w * face->near_plane);
+            known_w = (float)w;
+            known_depth = depth;
+        }
+        float32x4_t color = plain;
+        if (colored) color = vld1q_f32(face->rgba[i]);
+        if (biased) color = vaddq_f32(color, bias);
+        largest = vmaxq_u32(largest, vreinterpretq_u32_f32(color));
+        const float32x4_t scaled = vaddq_f32(vmulq_n_f32(vminq_f32(color, one), 255.0f), whole);
+        const uint8x8_t channels = vtbl1_u8(vreinterpret_u8_u16(vmovn_u32(vreinterpretq_u32_f32(scaled))), order);
+        const float32x2_t uv = vld1_f32(face->uv[i]);
+        largest_uv = vmax_u32(largest_uv, vshl_n_u32(vreinterpret_u32_f32(uv), 1));
+        uint32_t specular = previous[i].specular;
+        if (fog) {
+            const uint32_t amount = depth <= fog_start ? 255 : depth < fog_end
+                ? channel(1.0 - ((double)xyz[2] - face->fog_start) * face->fog_scale) : 0;
+            specular = amount << 24 | UINT32_C(0x00ffffff);
+        }
+        vst1_f32(&out[i].x, vld1_f32(xyz));
+        out[i].z = known_z;
+        out[i].rhw = known_w;
+        vst1_lane_u32(&out[i].diffuse, vorr_u32(vreinterpret_u32_u8(channels), opaque), 0);
+        out[i].specular = specular;
+        vst1_f32(&out[i].u, vadd_f32(uv, uv_bias));
+    }
+    // As unsigned numbers, negative values are above infinity, and no number is above both.
+    const uint32x2_t colors = vmax_u32(vget_low_u32(largest), vget_high_u32(largest));
+    const uint64_t limits = vget_lane_u64(vreinterpret_u64_u32(vpmax_u32(colors, largest_uv)), 0);
+    if (depth_wrong || (uint32_t)limits > INFINITE || (uint32_t)(limits >> 32) >= UINT32_C(0xff000000)) return false;
+    const uint32_t alpha = float_bits(face->rgba[colored ? count - 1 : 0][3]) & 0x7fffffff;
+    *x87_compare = alpha < ONE ? 0x0100 : alpha == ONE ? 0x4000 : 0;
+    return true;
+}
+#endif
+
+static bool pack_exact_face(const FacePack *face, const PackedVertex *previous, PackedVertex *out, uint16_t *x87_compare)
 {
     const bool fog = (face->flags & FACE_FOG) != 0;
     const bool transparent = (face->flags & FACE_ALPHA) != 0;
@@ -215,4 +308,31 @@ bool pack_face_vertices(const FacePack *face, const PackedVertex *previous, Pack
     }
     *x87_compare = alpha < 1.0 ? 0x0100 : alpha == 1.0 ? 0x4000 : 0;
     return true;
+}
+
+// The first REGULAR_CHECKS regular faces go both ways. Marker face-pack-scalar: every face the scalar way, as until 11.68.
+bool pack_face_vertices(const FacePack *face, const PackedVertex *previous, PackedVertex *out, uint16_t *x87_compare)
+{
+#if VITA_GOG_RACE_PLAY
+    enum { REGULAR_CHECKS = 4096 };
+    if (!scalar_only && !regular_failed) {
+        if (__builtin_expect(regular_checked >= REGULAR_CHECKS, true)) {
+            if (pack_regular_face(face, previous, out, x87_compare)) {
+                ++regular_faces;
+                return true;
+            }
+        } else {
+            PackedVertex regular[FACE_PACK_VERTEX_LIMIT];
+            uint16_t compare;
+            if (pack_regular_face(face, previous, regular, &compare)) {
+                ++regular_checked;
+                const bool packed = pack_exact_face(face, previous, out, x87_compare);
+                regular_failed = !packed || compare != *x87_compare || memcmp(regular, out, face->count * sizeof(*out));
+                return packed;
+            }
+        }
+        ++exact_faces;
+    }
+#endif
+    return pack_exact_face(face, previous, out, x87_compare);
 }

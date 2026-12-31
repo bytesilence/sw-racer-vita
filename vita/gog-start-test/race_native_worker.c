@@ -10,6 +10,7 @@
 
 void race_tick_read(uint32_t address, void *out, size_t bytes);
 void race_tick_write(uint32_t address, const void *in, size_t bytes);
+void race_tick_stop_late(void);
 
 extern const RaceNativeEntry race_native_worker_table[];
 extern const unsigned race_native_worker_count;
@@ -81,13 +82,16 @@ void race_native_worker_read_slow(uint32_t address, void *out, size_t bytes)
     ++slow_reads;
     count_slow(address);
     race_tick_read(address, out, bytes);
+    race_tick_stop_late();
 }
 
 void race_native_worker_write_slow(uint32_t address, const void *in, size_t bytes)
 {
     ++slow_writes;
     count_slow(address);
+    race_tick_stop_late();  // before anything reaches memory outside of the image
     race_tick_write(address, in, bytes);
+    race_tick_stop_late();
 }
 
 void race_native_worker_fault(uint32_t address, unsigned reason)

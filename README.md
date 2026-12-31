@@ -1,11 +1,11 @@
 # Star Wars Episode I: Racer for PS Vita
 
 An unofficial PS Vita port of the Windows version of *Star Wars Episode I: Racer* (1999). It runs the original game from
-your own copy, in full widescreen (960 × 544), with the full draw distance of the PC version and 30 fps as the target
-in races.
+your own copy, in full widescreen (960 × 544), with the full draw distance of the PC version. Races usually run at
+48–58 fps.
 
-> **Beta (0.9.0-beta.3).** The game is playable from start to finish in single player. Some screens are still slow and a
-> few graphics bugs are known. Bug reports are welcome.
+> **Beta (0.9.0-beta.4).** All tracks and tournaments can be played in single player. Some menu screens are still
+> slow and a few graphics bugs are known. Bug reports are welcome.
 
 > **Made with AI.** The code, the tools and this README were written with AI coding assistants: first OpenAI Codex,
 > then Claude by Anthropic. The maintainer directed the work, decided what goes in and tested it on real PS Vita
@@ -14,33 +14,37 @@ in races.
 **No game files and no ready-made VPK are included.** One command builds the VPK from your own copy of the game (GOG
 version).
 
-[What's new](#whats-new-in-090-beta3) · [Requirements](#requirements) · [Building](#building-the-vpk) ·
+[What's new](#whats-new-in-090-beta4) · [Requirements](#requirements) · [Building](#building-the-vpk) ·
 [Installation](#installation-on-the-vita) · [Updating](#updating) · [Controls](#controls) ·
 [Known issues](#known-issues) · [Milestones](#milestones) · [Reporting bugs](#reporting-bugs) ·
 [How it works](#how-it-works) · [License](#license)
 
-## What's new in 0.9.0-beta.3
+## What's new in 0.9.0-beta.4
 
-**beta.3 fixes a crash at the start of a race.** It was rare and depended on chance at the start of the game, so a restart
-usually helped. beta.1 and beta.2 have it too, please update.
+- **Much faster races.** Sky, moving parts of the tracks, engine flames, smoke and the checks against ground and walls now
+  run as native code. On all 25 tracks, 95 % of the frames are at 39 fps or better:
 
-New since beta.1:
+  | PS Vita 1000 at 500 MHz, one lap | beta.2 average | beta.4 average | beta.4, 95 % of the frames at least |
+  |---|---|---|---|
+  | Boonta Training Course | 42 fps | 58 fps | 51 fps |
+  | Spice Mine Run | 35 fps | 51 fps | 39 fps |
+  | Dethro's Revenge | not measured | 54 fps | 47 fps |
+  | Abyss | not measured | 51 fps | 45 fps |
 
-| Measured on a PS Vita 1000 at 500 MHz | beta.1 | beta.2 and later |
-|---|---|---|
-| Loading, until the main menu | 16 s | 3 s |
-| Loading a track (Sunken City, first time) | 13 s | 4 s |
-| From a race back to the menus | 15 s | 2 s |
-| Switching screens in Watto's shop | 3 s | under 1 s |
-| Watto's shop, buying parts | 20 fps | 40 fps |
-| Vehicle upgrades | 14 fps | 28 fps |
-| Boonta Training Course, average | 37 fps | 42 fps |
-| Spice Mine Run, average | 30 fps | 35 fps |
-| Spice Mine Run, frames at 30 fps or better | 67 % | 92 % |
+- **Less stutter** at the start of a race and during the camera flight before it.
+- **Your pod looks right:** the engines and their glow (Neva Kee, Sebulba), dark parts that were beige on newly unlocked
+  pods, and most pods no longer shine in dark tunnels. Your opponents no longer take on the light of your pod.
+- **Tracks look right:** the railings of rope bridges are complete, and the track no longer vanishes at the end of a race.
+- **Fire Mountain Rally** no longer stops in the middle of the race.
+- **Hangar and menus:** the large creature has its neck and the right texture, shadows are under the pods, *OK* and *Back*
+  no longer flash.
+- **The intro videos play while the game loads.** You can skip each of them, and also the winner ceremony.
+- **At most 60 fps**, which keeps the menus calm.
+- **Building on Windows with a double click** (see [Building](#building-the-vpk)). Updating on the PC keeps the game data
+  that an earlier build prepared.
+- **The version is on the start screen and in the main menu.** Please include it in bug reports.
 
-- **One command builds everything:** `release/build_all.sh`. It can also install Docker on Ubuntu and in WSL.
-- **Lighter build:** 15 instead of 25 minutes on the same Mac, and 4 GB of memory for Docker are enough.
-- **Smaller VPK:** 12 MB instead of 16 MB.
+If you still have beta.1 or beta.2, please update: beta.3 fixed a rare crash at the start of a race.
 
 ## Requirements
 
@@ -64,6 +68,17 @@ The VPK contains code translated from the game's executable and images made from
 Everything runs in Docker on your PC, and nothing from your game leaves your PC.
 
 **Windows 10 or 11.** The first time takes about an hour, most of it waiting. Plug in a laptop and leave the lid open.
+
+1. Download `Build-on-Windows.cmd` from the
+   [latest release](https://github.com/bytesilence/sw-racer-vita/releases/latest) and double-click it.
+2. Windows may show a blue warning because the file is not signed: click *More info*, then *Run anyway*. It is a plain
+   text file, you can read it in Notepad first.
+3. Follow the questions in the window. It sets up Ubuntu and Docker, finds your game and builds everything. If it asks for
+   a restart, double-click the file again afterwards.
+4. When it says *Ready*, the folder with everything for the Vita opens in Explorer.
+
+<details>
+<summary><b>By hand instead</b></summary>
 
 1. Right-click the Start button and open *Terminal (Admin)* or *Windows PowerShell (Admin)*. Type this and press Enter:
    ```
@@ -89,6 +104,8 @@ Everything runs in Docker on your PC, and nothing from your game leaves your PC.
    installed or as the GOG offline installer in your Downloads folder. Otherwise a window opens where you choose it.
 6. Leave the window open. When it says *Ready*, the folder with everything for the Vita opens in Explorer.
 
+</details>
+
 **macOS:** install [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/), give it 8 GB of memory in
 *Settings → Resources*, and download the offline installer from your GOG library to your Downloads folder. Then:
 ```sh
@@ -97,8 +114,8 @@ cd sw-racer-vita-main
 sh release/build_all.sh
 ```
 
-**Linux:** the three lines from step 4 above. On Ubuntu and Debian the script offers to install Docker, elsewhere install it
-first.
+**Linux:** the three lines from step 4 of *By hand instead* above. On Ubuntu and Debian the script offers to install
+Docker, elsewhere install it first.
 
 You can give the script a game folder or the GOG offline installer. A Windows PC is not needed: it extracts the installer
 itself (keep any `.bin` parts next to it).
@@ -115,7 +132,7 @@ along, `--output FOLDER` writes the result somewhere else.
 
 - *"Killed" or exit code 137*: Docker ran out of memory. Give it more, or run `JOBS=2 sh release/build_all.sh`.
 - *"not the game build this port supports"*: update the game in GOG Galaxy or download the current offline installer.
-- *"runs under WSL 1"* or *"Docker does not run"* in Windows: do step 2 above.
+- *"runs under WSL 1"* or *"Docker does not run"* in Windows: do step 2 of *By hand instead* above.
 - *The PowerShell window seems to hang*: press Esc, a click into the window pauses it.
 - *Docker Desktop in Windows*: turn on *Settings → Resources → WSL integration* for Ubuntu.
 - *Many compiler warnings*: expected, they do not stop the build.
@@ -164,6 +181,9 @@ If a file is missing, the game says so at start. The first start takes a few sec
 
 ## Updating
 
+**Windows:** double-click `Build-on-Windows.cmd` again. It downloads the new version and builds it.
+
+**By hand, or on macOS and Linux:**
 ```sh
 cd sw-racer-vita
 git pull
@@ -189,33 +209,30 @@ delete the folder `sw-racer-vita-main` first and run the three macOS commands ag
 In menus, the left stick or D-pad moves, Cross confirms and Circle goes back.
 
 Pilots, records and settings are in `ux0:data/SW_RACER/save/`. Copy this folder to back up your progress.
+The game makes `ux0:data/SW_RACER/course-cache/` itself for faster loading. You can delete it at any time.
 
 ## Performance
 
-At 500 MHz with the recommended plugins, races run at about 30–40 fps, depending on the track and the opponents nearby.
-The open mine section of Spice Mine Run drops to about 25 fps. The vehicle selection and Watto's shop run at about
-27–40 fps. The graphics settings are tuned for the Vita, changing them in the options may cost performance.
+At 500 MHz with the recommended plugins, races average 48–58 fps on all 25 tracks. On most tracks, the slowest moments are
+right after the start, when all pods are close together. The vehicle selection and Watto's shop run at about 27–40 fps.
+The graphics settings are tuned for the Vita, changing them in the options may cost performance.
 
 ## Known issues
 
 - Multiplayer is not supported.
 - After most scene changes, parts of the 3D scene are missing for a second or two.
 - At the start of a race, the energy binder between the engines can show parts of the scenery behind it.
-- At the end of a race, the track can disappear for a moment before the menu appears.
-- The winner ceremony cannot be skipped and pauses before the menu appears.
-- In the hangar, the large creature behind the pod can have a wrong texture and a missing neck, and a small broken model
-  can appear in the background.
-- A 3D frame can flash briefly just before the intro videos.
+- The main menu stays on the screen for a moment before the cantina appears.
+- On some tracks, the picture stops for about a second right after loading.
 
 ## Milestones
 
 In this order, without dates:
 
-1. **Steady 30 fps in races**, also in wide open areas like the mine of Spice Mine Run.
-2. **Graphics:** the known issues above and missing parts of models in the hangar.
-3. **Faster screens outside races**, and loading the race while the planet video plays.
-4. **No more emulator:** translate the rest of the game and remove Unicorn completely.
-5. **Multiplayer** between two or more Vitas over the local network, once the emulator is gone.
+1. **Graphics:** the known issues above.
+2. **Faster screens outside races**, and loading the race while the planet video plays.
+3. **No more emulator:** translate the rest of the game and remove Unicorn completely.
+4. **Multiplayer** between two or more Vitas over the local network, once the emulator is gone.
 
 ## Reporting bugs
 

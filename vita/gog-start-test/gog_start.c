@@ -20,6 +20,9 @@
 #include "vita_audio.h"
 #include "win32_audio.h"
 #include "movie_player.h"
+#include "movie_start.h"
+#include "course_textures.h"
+#include "picture_limit.h"
 #endif
 #include "guest_pc_profile.h"
 #if VITA_GOG_WORLD_CULL
@@ -744,6 +747,7 @@ typedef struct {
     uint32_t stopped_import;
     bool guest_menu_exited;
     uint64_t guest_started, guest_last_report;
+    uint64_t films_us;  // spent in films on this thread; movie_start_us has those beside the loading
     uint64_t graphics_host_us;
     uint64_t graphics_last_sample_us;
     uint64_t win32_host_us, win32_last_sample_us;
@@ -986,6 +990,23 @@ static void report_guest_heap_stage(Probe *probe, uc_engine *uc)
     fprintf(probe->log, "guest_heap_stage screen=%d race_load=%u win32_capacity=%" PRIu32 " win32_committed=%" PRIu32
         " win32_used=%" PRIu32 " largest_virtual_gap=%" PRIu32 " game_reserved=%" PRIu32 " game_committed=%" PRIu32 "\n",
         screen, load, heap->capacity, heap->committed, used, largest, probe->reserved_size, probe->committed_size);
+}
+
+static bool picture_limit_off;  // marker picture-limit-off: as many pictures as it can, as until 11.93
+
+static void limit_pictures(uc_engine *uc, FILE *log, const Win32Input *input, unsigned color_clears)
+{
+    static PictureLimit limit;
+    static unsigned reported;
+    if (picture_limit_off) return;
+    const uint32_t wait = picture_limit_wait(&limit, sceKernelGetSystemTimeWide(),
+        input->state_reads + input->event_reads + input->joystick_reads);
+    if (wait) sceKernelDelayThread(wait);
+    if (limit.pictures - reported < (gog_diagnostics ? 512 : 4096)) return;
+    reported = limit.pictures;
+    fprintf(log, "picture_limit screen=%" PRId32 " load=%u pictures=%" PRIu32 " waits=%" PRIu32 " waited_us=%" PRIu64
+        " menu_color_clears=%u\n", race_drive_menu_screen(uc), race_drive_load_count(), limit.pictures, limit.waits, limit.waited_us,
+        color_clears);
 }
 
 static void account_present(Probe *probe, uc_engine *uc)
@@ -1524,7 +1545,14 @@ static bool play_movie(uc_engine *uc, Probe *probe, uint32_t guest_path)
     for (const char *c = path; *c; ++c) {
         if (*c == '\\' || *c == '/') name = c + 1;
     }
-    if (movie_player_play(&probe->graphics, probe->log, probe->files.root, name)) {
+    const MovieStartFilm start = movie_start_take(name);  // already played while the game was loading?
+    bool shown = start != MOVIE_START_UNKNOWN;  // beside the loading, even if none was seen: presses from that time are dropped too
+    if (!shown) {
+        const uint64_t began = sceKernelGetProcessTimeWide();
+        shown = movie_player_play(&probe->graphics, probe->log, probe->files.root, name);
+        probe->films_us += sceKernelGetProcessTimeWide() - began;
+    }
+    if (shown) {
         static const uint32_t none[3];
         uc_mem_write(uc, ACCEPT_PRESSED, none, sizeof(none));
         uc_mem_write(uc, RACE_BUTTONS, none, sizeof(none[0]));
@@ -2114,6 +2142,10 @@ static void on_import_body(uc_engine *uc, uint64_t address, uint32_t size, void 
         fprintf(probe->log, "race_import_slow address=%08" PRIx64 " elapsed_us=%" PRIu64 "\n", address, elapsed);
     }
 #endif
+#if VITA_GOG_RACE_PLAY
+    // The start films ran beside the loading and are over: the loading bar comes back.
+    if (movie_start_poll() && win32_draw_show_primary(&probe->draw)) movie_start_repainted();
+#endif
     if (probe->mismatch || pending_guest_call(probe)) {
         check(probe->log, "stop", uc_emu_stop(uc));
     } else if (probe->guest_started != 0 && probe->callback_depth == 0 && (++probe->progress_calls & 63) == 0) {
@@ -2336,7 +2368,12 @@ static void on_race_voice(uc_engine *uc, uint64_t address, uint32_t size, void *
     (void)address;
     (void)size;
     Probe *probe = data;
-    if (!probe->files.indexed_wave_opens || (!probe->input.race_active && !probe->input.drive_override)) return;
+    if (!probe->files.indexed_wave_opens) return;
+    // 11.90 (Punkt 81): not only in the race. The game thread opened and read the announcer's first line in the camera flight itself, and
+    // in 4 of 17 flights on the OLED the picture stood still for 2.2 to 3.9 s there. Nothing in the game waits for the end of a load:
+    // the announcer counts the length from the sound list (0x44a930), a channel asks its source only whether it plays (0x4850c0).
+    const bool racing = probe->input.race_active || probe->input.drive_override;
+    if (!racing && (!probe->files.async_outside_race || !race_drive_outside_race(uc))) return;
     uint32_t sp, path, sound, entry[10];
     char native[WIN32_NATIVE_PATH_SIZE];
     if (uc_reg_read(uc, UC_X86_REG_ESP, &sp) != UC_ERR_OK
@@ -2345,6 +2382,7 @@ static void on_race_voice(uc_engine *uc, uint64_t address, uint32_t size, void *
         || uc_mem_read(uc, sound + 0x24, entry, sizeof(entry)) != UC_ERR_OK || (entry[0] & 9)
         || !win32_file_voice_path(uc, &probe->files, path, entry[6], entry[1], native)
         || !win32_audio_queue_voice(entry[9], native, entry[6], entry[1], probe->files.measure_wave_io)) return;
+    if (!racing) fprintf(probe->log, "voice_outside_race load=%u bytes=%" PRIu32 " path=%s\n", race_drive_load_count(), entry[1], native);
 
     // This path already allocated the source. Match the original loaded bit
     // and use its success epilogue after dropping the pending fileOpen arguments.
@@ -2507,6 +2545,9 @@ static void on_com_method_body(uc_engine *uc, uint64_t address, uint32_t size, v
         check(log, "stop_at_graphics_failure", uc_emu_stop(uc));
         return;
     }
+#if VITA_GOG_RACE_PLAY
+    if (!input && interface == WIN32_DIRECT3D3 && slot == 3) movie_start_begin(&probe->graphics, log, probe->files.root);
+#endif
     uint32_t result;
     if (input) {
         uint64_t started = sceKernelGetProcessTimeWide();
@@ -2600,6 +2641,7 @@ static void on_com_method_body(uc_engine *uc, uint64_t address, uint32_t size, v
                 fprintf(log, "startup_first_frame_us=%" PRIu64 " native_waves=%u missing_waves=%u searched_waves=%u"
                     " sound_list_us=%" PRIu64 "\n", sceKernelGetProcessTimeWide() - probe->guest_started, probe->native_waves,
                     probe->missing_waves, probe->searched_waves, probe->last_wave_us - probe->first_wave_us);
+                win32_input_menu_shown(&probe->input, log);
                 fflush(log);
             }
 #endif
@@ -2672,6 +2714,7 @@ static void on_com_method_body(uc_engine *uc, uint64_t address, uint32_t size, v
 #endif
             race_drive_present(uc, probe->graphics_host_us, probe->win32_host_us);
 #if VITA_GOG_RACE_PLAY
+            limit_pictures(uc, log, &probe->input, probe->draw.menu_color_clears);
             if (diagnostic_start) {
                 race_drive_report_frame_cost(draw_us, sceKernelGetProcessTimeWide() - diagnostic_start, probe->win32_host_us);
             }
@@ -2820,7 +2863,12 @@ static void sample_guest_activity(uc_engine *uc, Probe *probe)
     // A manually controlled game can outlast the diagnostic session limit.
     if (!gog_headless_benchmark && !session_profile && probe->draw.gpu_frames) return;
 #endif
-    if (now - probe->guest_started >= limit) {
+    uint64_t films = 0;
+#if VITA_GOG_RACE_PLAY
+    // Since 11.64 the first 3D picture comes after the start films. All three take 290 s, almost the whole limit.
+    films = probe->films_us + movie_start_us();
+#endif
+    if (now - probe->guest_started >= limit + films) {
         fputs("error=guest_wall_time_limit\n", probe->log);
         probe->mismatch = true;
         check(probe->log, "stop_at_guest_wall_time_limit", uc_emu_stop(uc));
@@ -2990,6 +3038,45 @@ static bool call_guest(uc_engine *uc, Probe *probe, const Win32GuestCallback *ca
     }
     return check(log, "free_window_context", uc_context_free(context)) && passed;
 }
+
+#if VITA_GOG_RACE_PLAY
+// 11.91: 0x48aa80 for a list of textures in one run of the emulator; each start of it costs 0.25 ms on the Vita. The stack holds one
+// frame per texture, as its only caller (0x48e604) makes them: the return address, whose code takes the two arguments off the stack and
+// returns, and the arguments. That return goes on with the next texture. The registers are always put back.
+static bool load_course_textures(uc_engine *uc, void *owner, const CourseTexture *textures, unsigned count)
+{
+    enum { LOAD_TEXTURE = 0x48aa80, AFTER_LOAD = 0x48e609 };
+    static const uint8_t after_load[] = {0x83, 0xc4, 0x08, 0xc3};  // add esp, 8; ret
+    Probe *probe = owner;
+    uint32_t frames[COURSE_TEXTURES_AT_ONCE][4], sp, ip = 0;
+    uint8_t code[sizeof(after_load)];
+    const uint32_t bytes = count * sizeof(*frames);
+    uc_context *context = NULL;
+    if (!count || count > COURSE_TEXTURES_AT_ONCE || probe->callback_depth >= 4
+        || uc_mem_read(uc, AFTER_LOAD, code, sizeof(code)) != UC_ERR_OK || memcmp(code, after_load, sizeof(code))
+        || uc_reg_read(uc, UC_X86_REG_ESP, &sp) != UC_ERR_OK || sp < STACK_BASE + bytes || sp > STACK_BASE + STACK_SIZE
+        || !check(probe->log, "alloc_texture_context", uc_context_alloc(uc, &context))) return false;
+    if (!check(probe->log, "save_texture_context", uc_context_save(uc, context))) {
+        uc_context_free(context);
+        return false;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        frames[i][0] = AFTER_LOAD;
+        frames[i][1] = textures[i].texture;
+        frames[i][2] = textures[i].format;
+        frames[i][3] = i + 1 < count ? LOAD_TEXTURE : CALLBACK_RETURN;
+    }
+    sp -= bytes;
+    ++probe->callback_depth;
+    const bool done = uc_mem_write(uc, sp, frames, bytes) == UC_ERR_OK && uc_reg_write(uc, UC_X86_REG_ESP, &sp) == UC_ERR_OK
+        && execute_guest_range(uc, probe, LOAD_TEXTURE, CALLBACK_RETURN, 0) && probe->stopped_import == 0
+        && uc_reg_read(uc, UC_X86_REG_EIP, &ip) == UC_ERR_OK && ip == CALLBACK_RETURN;
+    --probe->callback_depth;
+    const bool restored = check(probe->log, "restore_texture_context", uc_context_restore(uc, context));
+    uc_context_free(context);
+    return done && restored;
+}
+#endif
 
 static bool send_window_message(uc_engine *uc, Probe *probe, uint32_t message, uint32_t wparam,
     uint32_t lparam, uint32_t *result)
@@ -3796,6 +3883,11 @@ static bool execute_guest_range_inner(uc_engine *uc, Probe *probe, uint32_t next
             if (probe->guest_menu_exited) return until == 0 && !probe->mismatch;
             if (!native_done) return false;
 #if VITA_GOG_RACE_PLAY
+            if (region == RACE_REGION_LOAD && race_tick_course_built()) {
+                course_textures_load(uc, &probe->draw, load_course_textures, probe, race_drive_load_count());
+                if (probe->mismatch) return false;
+                if (probe->stopped_import != 0) return true;  // as below: the game asked for something the port does not have
+            }
             if (region == RACE_REGION_HUD && race_tick_scene_hud_pending()) {
                 const bool deferred = win32_draw_deferred_flip_begin(uc, &probe->draw);
                 if (deferred && race_tick_scene_tail_begin(race_tick_bridge, draw, probe, &next)) {
@@ -3899,6 +3991,9 @@ bool run_gog_start(FILE *exe, FILE *log, const char *executable_path)
 #if VITA_GOG_RACE_PLAY
     text_entry_log(log);
     movie_player_configure(log);
+    course_textures_open(log);
+    picture_limit_off = sceIoRemove("ux0:/data/SW_RACER/picture-limit-off.txt") >= 0;
+    fprintf(log, "picture_limit=%s\n", picture_limit_off ? "off" : "60");
 #endif
     uint8_t *image = load_gog_pe(exe, log);
     if (image == NULL) {
@@ -4012,7 +4107,8 @@ bool run_gog_start(FILE *exe, FILE *log, const char *executable_path)
             if (gog_isolated_saves && sceIoRemove("ux0:/data/SW_RACER/race-sfx-preload.txt") >= 0)
                 fprintf(log, "race_sfx_preload=%s\n", win32_files_enable_race_sfx(&probe.files) ? "loader" : "unavailable");
             probe.files.async_effects = sceIoRemove("ux0:/data/SW_RACER/race-sfx-sync.txt") < 0;
-            fprintf(log, "race_sfx_async=%u\n", probe.files.async_effects);
+            probe.files.async_outside_race = sceIoRemove("ux0:/data/SW_RACER/flight-voice-old.txt") < 0;
+            fprintf(log, "race_sfx_async=%u outside_race=%u\n", probe.files.async_effects, probe.files.async_outside_race);
             win32_audio_start_voice_worker(log, &probe.files);
         }
 #endif
@@ -4160,6 +4256,7 @@ bool run_gog_start(FILE *exe, FILE *log, const char *executable_path)
         }
         stop_guest_pc_profile(log);
 #if VITA_GOG_RACE_PLAY
+        movie_start_close();  // before the render thread, the sound and the report it uses
         unicorn_ledger_close();
         race_report_end();
         win32_draw_deferred_flip_report(&probe.draw);

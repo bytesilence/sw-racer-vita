@@ -205,15 +205,6 @@ static bool prepare_reference(uc_engine *uc)
 }
 
 #if VITA_GOG_RACE_PLAY
-void spline_map_xy(const uint8_t *basis, const uint32_t (*nodes)[21], unsigned first, unsigned next,
-    float fraction, float xy[2])
-{
-    const uint32_t ids[4] = {first, next, 0, 0};
-    float sample[12];
-    spline_curve_sample(basis, nodes, ids, 1, 1, fraction, sample);
-    memcpy(xy, sample, sizeof(float[2]));
-}
-
 bool spline_matrix_recompiled(uc_engine *uc, SplineMatrixCall *candidate)
 {
     if (candidate->stack < 512 || !valid_range(candidate->stack, sizeof(candidate->params))) return false;

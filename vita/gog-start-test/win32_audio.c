@@ -47,6 +47,7 @@ static bool device_active;
 static struct { VitaAudioVoice *voice; uint32_t start, first, second; } lock_region;
 
 enum { VOICE_JOBS = 16 };  // 11.03: effects as well (crashes come in bursts); a full queue falls back to the race thread
+enum { VOICE_SLOW_US = 100000 };
 typedef struct {
     VitaAudioBuffer *buffer;
     uint32_t offset;
@@ -147,7 +148,9 @@ static int voice_worker(SceSize args, void *data)
             atomic_fetch_or_explicit(&voice_loader.observed_cores, 1u << info.currentCpuId, memory_order_relaxed);
         }
         VitaAudioBuffer *buffer = job.buffer;
+        const uint64_t opening = sceKernelGetProcessTimeWide();
         const SceUID fd = sceIoOpen(job.path, SCE_O_RDONLY, 0);
+        const unsigned open_us = (unsigned)(sceKernelGetProcessTimeWide() - opening);
         uint32_t done = 0;
         if (fd >= 0) {
             while (done < buffer->bytes) {
@@ -160,7 +163,7 @@ static int voice_worker(SceSize args, void *data)
         }
         const bool loaded = done == buffer->bytes;
         const uint32_t hash = job.measure && loaded ? wave_pcm_hash(buffer) : 0;
-        const unsigned elapsed = job.measure ? (unsigned)(sceKernelGetProcessTimeWide() - job.queued_at) : 0;
+        const unsigned elapsed = (unsigned)(sceKernelGetProcessTimeWide() - job.queued_at);
         vita_audio_lock();
         buffer->failed = !loaded;
         buffer->pending = false;
@@ -175,6 +178,9 @@ static int voice_worker(SceSize args, void *data)
         vita_audio_drop_buffer(buffer);
         vita_audio_unlock();
         vita_audio_wake();
+        // 11.90: from the queue to the last byte, and the opening alone.
+        if (elapsed > VOICE_SLOW_US)
+            fprintf(report, "voice_load_slow us=%u open_us=%u loaded=%u path=%s\n", elapsed, open_us, loaded, job.path);
     }
     return 0;
 }
@@ -232,7 +238,7 @@ bool win32_audio_queue_voice(uint32_t source, const char *path, uint32_t offset,
         const unsigned index = (voice_loader.head + voice_loader.count) % VOICE_JOBS;
         VoiceJob *job = &voice_loader.jobs[index];
         *job = (VoiceJob){.buffer = buffer, .offset = offset, .measure = measure,
-            .queued_at = measure ? sceKernelGetProcessTimeWide() : 0};
+            .queued_at = sceKernelGetProcessTimeWide()};
         strcpy(job->path, path);
         if (sceKernelSignalSema(voice_wake, 1) >= 0) {
             ++buffer->refs;

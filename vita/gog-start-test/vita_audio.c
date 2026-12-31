@@ -428,7 +428,8 @@ static float bounded(float x, float lower, float upper)
 
 static void voice_gain(const VitaAudioVoice *voice, int *left, int *right)
 {
-    float gain = voice->gain * vita_audio_master * 0.65f;
+    // A film beside the loading: the game sets its master volume to 0.8 and then to 1 meanwhile (0x48496d, 0x421e90).
+    float gain = voice->gain * (voice->film ? 1.0f : vita_audio_master) * 0.65f;
     float l = voice->pan_left, r = voice->pan_right;
     if (voice->spatial) {
         float delta[3];
@@ -579,6 +580,8 @@ static void max_value(atomic_uint *field, unsigned value)
     }
 }
 
+static bool films_only;  // under the audio mutex
+static bool kept;        // a film thread hangs and may still use the mutex, its voice and the semaphore
 static bool measure_timing;
 static struct {
     unsigned submissions, intervals, late, productive_late;
@@ -610,7 +613,7 @@ static int mix_worker(SceSize args, void *data)
         const uint64_t locked = timing_run ? sceKernelGetSystemTimeWide() : 0;
         for (unsigned i = 0; i < VITA_AUDIO_VOICES; ++i) {
             VitaAudioVoice *voice = &vita_audio_voices[i];
-            if (voice->playing && voice->buffer && !voice->buffer->pending && !voice->buffer->failed) {
+            if (voice->playing && voice->film == films_only && voice->buffer && !voice->buffer->pending && !voice->buffer->failed) {
                 if (voice->buffer->async_unmixed) {
                     voice->buffer->async_unmixed = false;
                     atomic_fetch_add_explicit(&async_voices_mixed, 1, memory_order_relaxed);
@@ -676,7 +679,7 @@ static int mix_worker(SceSize args, void *data)
     return 0;
 }
 
-bool vita_audio_available(void) { return worker >= 0; }
+bool vita_audio_available(void) { return __atomic_load_n(&worker, __ATOMIC_RELAXED) >= 0; }
 void vita_audio_lock(void)
 {
     const bool trace = atomic_load_explicit(&trace_audio, memory_order_relaxed);
@@ -700,6 +703,17 @@ void vita_audio_unlock(void)
 }
 
 void vita_audio_wake(void) { sceKernelSignalSema(wake, 1); }
+
+void vita_audio_films_only(bool on)
+{
+    if (!vita_audio_available()) return;
+    vita_audio_lock();
+    films_only = on;
+    vita_audio_unlock();
+    vita_audio_wake();  // the mixer sleeps when nothing was mixed; a voice the game has started meanwhile would stay silent
+}
+
+void vita_audio_keep(void) { kept = true; }
 
 void vita_audio_drop_buffer(VitaAudioBuffer *buffer)
 {
@@ -738,7 +752,7 @@ void vita_audio_close(FILE *log)
         vita_audio_wake();
         sceKernelWaitThreadEnd(worker, NULL, NULL);
         sceKernelDeleteThread(worker);
-        worker = -1;
+        __atomic_store_n(&worker, -1, __ATOMIC_RELAXED);
         vita_audio_report(log, 0);
         if (measure_timing) {
             fprintf(log, "audio_timing submissions=%u intervals=%u over_12500=%u after_output_over_10667=%u"
@@ -753,10 +767,12 @@ void vita_audio_close(FILE *log)
     // write to an event slot after both remaining audio workers have joined.
     report_audio_trace(log);
     if (music.voice) vita_audio_release_music(music.voice);
+    if (port >= 0) sceAudioOutReleasePort(port);
+    port = -1;
+    if (kept) return;  // the process ends now
     if (wake >= 0) sceKernelDeleteSema(wake);
     if (mutex >= 0) sceKernelDeleteMutex(mutex);
-    if (port >= 0) sceAudioOutReleasePort(port);
-    wake = mutex = port = -1;
+    wake = mutex = -1;
     for (unsigned i = 0; i < VITA_AUDIO_VOICES; ++i) {
         vita_audio_drop_buffer(vita_audio_voices[i].buffer);
         vita_audio_voices[i] = (VitaAudioVoice){0};

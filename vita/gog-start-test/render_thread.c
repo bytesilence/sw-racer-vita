@@ -3,6 +3,7 @@
 #include "gpu_timing.h"
 #include "race_report.h"
 #include "gog_start.h"
+#include "movie_start.h"
 #include "race_drive.h"
 #include "race_tick.h"
 #include "mesh_transform.h"
@@ -776,7 +777,12 @@ static bool execute(const RenderCommand *c)
 {
     switch (c->operation) {
         case RENDER_OPEN: return vita_graphics_open(c->mutable_graphics, c->log);
-        case RENDER_SURFACE: return vita_graphics_present(c->mutable_graphics, c->log, c->pixels, c->width, c->height);
+        case RENDER_SURFACE:
+            // While the start films run beside the loading, the game's own pictures are left out.
+            return movie_start_covers_game()
+                || vita_graphics_present(c->mutable_graphics, c->log, c->pixels, c->width, c->height);
+        case RENDER_SYNC: return true;
+        case RENDER_TEXTURE_ROOM: *c->texture_out = vita_graphics_texture_room(); return true;
         case RENDER_TARGET_OPEN: return vita_graphics_target_open(c->mutable_target, c->log, c->width, c->height);
         case RENDER_TARGET_CLOSE: vita_graphics_target_close(c->mutable_target); return true;
         case RENDER_TARGET_BEGIN: return vita_graphics_target_begin(c->target, c->width, c->height);
@@ -823,6 +829,11 @@ static bool execute(const RenderCommand *c)
         case RENDER_MESH_UPDATE: {
             VitaRetainedMesh copy = c->read_mesh;
             VitaRetainedMesh *slot = mesh_slot(copy.vertices);
+            if (c->mesh_positions) {
+                // As RENDER_MESH_COLOR: an update that no longer fits its mesh is skipped, the figure keeps its last joints.
+                (void)vita_graphics_update_mesh_positions(slot ? slot : &copy, c->vertices, c->vertex_count);
+                return true;
+            }
             return slot ? slot->count && vita_graphics_update_mesh_vertices(slot, c->vertices, c->vertex_count)
                 : vita_graphics_update_mesh_vertices(&copy, c->vertices, c->vertex_count);
         }
@@ -957,7 +968,7 @@ static int render_worker(SceSize size, void *argument)
     uint64_t face_pack_us = 0, world_overlap_us = 0, pod_overlap_us = 0, hud_overlap_us = 0;
     unsigned packed_lists = 0, packed_faces = 0, packed_vertices = 0;
     const VitaGraphicsTarget *active_target = NULL;
-    while (sceKernelWaitSema(ready, 1, NULL) >= 0) {
+    while (movie_start_next_batch(ready, active_target != NULL)) {
         if (atomic_load_explicit(&stopping, memory_order_acquire)) break;
         RenderBatch *batch = atomic_load_explicit(&submitted, memory_order_acquire);
         const unsigned release_cause = wait_for_present_release(batch);

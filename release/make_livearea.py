@@ -12,7 +12,10 @@ Output in OUT/sce_sys (indexed 8-bit PNGs with 256 palette entries, as the Vita 
 
 Needs Pillow (pip install pillow) or, on macOS, the system tool sips.
 
-    python3 make_livearea.py "GOG GAME FOLDER" OUT
+    python3 make_livearea.py "GOG GAME FOLDER" OUT [VERSION SWEP1RCR.EXE]
+
+With VERSION, the loading image shows it at the bottom left, in the game's own small font from the EXE and in the same size as in the main
+menu.
 """
 import os
 import shutil
@@ -251,6 +254,74 @@ def rounded_panel(width, height, radius, color):
     return width, height, pixels
 
 
+# ---- the version on the loading image, in the font of the main menu ----
+
+class Exe:
+    """The sections of the game's EXE, read by address."""
+
+    def __init__(self, path):
+        self.data = open(path, "rb").read()
+        header, = struct.unpack_from("<I", self.data, 0x3C)
+        count, = struct.unpack_from("<H", self.data, header + 6)
+        base, = struct.unpack_from("<I", self.data, header + 52)
+        table = header + 24 + struct.unpack_from("<H", self.data, header + 20)[0]
+        self.sections = [struct.unpack_from("<III", self.data, table + 40 * i + 12) for i in range(count)]
+        self.sections = [(base + address, length, raw) for address, length, raw in self.sections]
+
+    def read(self, address, form):
+        for start, length, raw in self.sections:
+            if start <= address and address + struct.calcsize(form) <= start + length:
+                return struct.unpack_from(form, self.data, raw + address - start)
+        raise ValueError(f"address {address:#x} is not in the EXE")
+
+
+FONT, FONT_PAGE, FONT_GLYPHS = 0x4BF918, 8, 0x5C  # the smallest font: one page of 64 x 128 points with 4 bits, 16 bytes for every letter
+PAGE_WIDTH, PAGE_HEIGHT = 64, 128
+POINT = 544 / 480  # pixels for one point of the font, as in the main menu
+MARGIN, SHADOW, OPACITY = 12, 1, 176 / 255
+# The hyphen of the font looks like a dot. This one is as wide as the bars of the letters, drawn into an empty place of the page (as in the
+# main menu, font_pages.c): step, up, back, column, row, width, height.
+DASH = (8, -3, -1, 2, 113, 5, 2)
+
+
+def draw_version(image, exe, text):
+    """Write the text at the bottom left: white, partly transparent, with a shadow one point to the right and below."""
+    width, height, pixels = image
+    page, = exe.read(exe.read(FONT + FONT_PAGE, "<I")[0], f"<{PAGE_WIDTH * PAGE_HEIGHT // 2}s")
+    points = [value / 15 for byte in page for value in (byte >> 4, byte & 15)]
+    glyphs, = exe.read(FONT + FONT_GLYPHS, "<I")
+    for x in range(DASH[5]):
+        points[DASH[4] * PAGE_WIDTH + DASH[3] + x], points[(DASH[4] + 1) * PAGE_WIDTH + DASH[3] + x] = 1, 5 / 15
+    letters, x, tall = [], 0, 0
+    for letter in text.upper():  # the font has capitals only
+        step, up, back, u, v, w, h = DASH if letter == "-" else exe.read(glyphs + 16 * (ord(letter) - 32), "<8h")[1:]
+        if u >= 0:
+            letters.append((x - back, -up, u, v, w, h))
+            tall = max(tall, h - up)
+        x += step
+
+    def coverage(u, v):
+        # Between the points of the font, with the edge drawn together, so that the letters stay sharp.
+        u, v = u - 0.5, v - 0.5
+        x0, y0 = int(u // 1), int(v // 1)
+        fx, fy = u - x0, v - y0
+        at = [[points[min(max(y0 + j, 0), PAGE_HEIGHT - 1) * PAGE_WIDTH + min(max(x0 + i, 0), PAGE_WIDTH - 1)] for i in (0, 1)] for j in (0, 1)]
+        value = (at[0][0] * (1 - fx) + at[0][1] * fx) * (1 - fy) + (at[1][0] * (1 - fx) + at[1][1] * fx) * fy
+        return min(max((value - 0.5) / 0.6 + 0.5, 0), 1)
+
+    for offset, color in ((SHADOW, 0), (0, 255)):
+        for right, down, u, v, w, h in letters:
+            left = MARGIN + (right + offset) * POINT
+            top = height - MARGIN - (tall - down - offset) * POINT
+            for y in range(int(top), min(int(top + h * POINT) + 1, height)):
+                for x in range(int(left), min(int(left + w * POINT) + 1, width)):
+                    s, t = (x + 0.5 - left) / POINT, (y + 0.5 - top) / POINT
+                    if 0 <= s < w and 0 <= t < h:
+                        a = coverage(u + s, v + t) * OPACITY
+                        old = pixels[y * width + x]
+                        pixels[y * width + x] = tuple(round(c + (color - c) * a) for c in old[:3]) + old[3:]
+
+
 def save_indexed(image, path, alpha):
     indices, palette = quantize(*image, alpha)
     write_indexed_png(path, image[0], image[1], indices, palette, alpha)
@@ -272,6 +343,7 @@ def find_icon(game):
 
 def main():
     game, out = sys.argv[1], sys.argv[2]
+    version, exe = sys.argv[3:5] if len(sys.argv) > 3 else (None, None)
     images = os.path.join(game, "data", "images")
     needed = [os.path.join(images, f"{name}.TGA") for name in ("splash", "GREYEDSPLASH", "star", "wars", "episode1", "racer")]
     missing = [path for path in needed if not os.path.isfile(path)]
@@ -305,6 +377,8 @@ def main():
         bg = crop(scaled(source, 840, 630, work), 0, bg_y, 840, 500)
         save_indexed(bg, os.path.join(out, f"bg-{name}.png"), False)
         pic = crop(scaled(source, 960, 720, work), 0, pic_y, 960, 544)
+        if version:
+            draw_version(pic, Exe(exe), version)
         save_indexed(pic, os.path.join(out, f"pic0-{name}.png"), False)
 
     # Start image 280 x 158: the logo from the game's logo parts on a translucent dark panel.

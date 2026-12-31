@@ -32,6 +32,9 @@ typedef enum {
 
 extern RaceNativeMode race_native_mode;
 extern bool race_native_frame_on;
+// 11.59: base colours in the loading pass (native_runtime.h nx_base_colors): meshes converted, those with a base colour.
+extern bool race_base_colors;
+extern unsigned race_base_counts[2];
 extern uint8_t race_native_entry_bits[(RACE_NATIVE_CODE_HIGH - RACE_NATIVE_CODE_LOW + 7) / 8];
 extern uint8_t race_native_loop_bits[(RACE_NATIVE_CODE_HIGH - RACE_NATIVE_CODE_LOW + 7) / 8];
 // Await of the innermost waiting fiber (0: none).

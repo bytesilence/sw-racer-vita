@@ -163,6 +163,7 @@ enum {
     HUD_LOCAL_PLAYERS = 0x0050ca18, HUD_EVENT_MANAGERS = 0x004bfec0, HUD_JUDGE_TAG = 0x4a646765,
     JUDGE_FLAGS = 8, JUDGE_HUD_MODE = 0x124, JUDGE_LAST_HUD_STATE = 2, JUDGE_TEARDOWN_STATE = 6, JUDGE_TIMER = 0x0c, HUD_MODE_GAP_ARROWS = 0,
     HUD_OPAQUE_FACES = 0x005330c0, HUD_OPAQUE_COUNT = 0x006930c8, HUD_ALPHA_FACES = 0x006830c8, HUD_ALPHA_COUNT = 0x00af30d8,
+    HUD_FLUSHED_COUNT = 0x00deb0e8,  // Flächen, die beide Listen seit Bildbeginn ausgegeben haben
     HUD_FACE_BYTES = 64, HUD_FACE_LIMIT = 1024, FACE_CORNERS = 8, FACE_XYZ = 0x10, FACE_MATERIAL = 0x1c, FACE_CORNER_LIMIT = 16,
     HUD_PLAN_LIMIT = 96, HUD_PAGE_LIMIT = 16,
     DESIGN_WIDTH = 320, TOP_BAR_LIMIT = 50, TOP_BAND_LIMIT = 60,
@@ -221,11 +222,25 @@ typedef struct {
     float left, right, top, bottom, left_to, factor, top_to, factor_y;
 } HudSpritePage;
 
+// Eine Flächenliste des Spiels in diesem Bild: bis wohin ihre Flächen schon behandelt sind.
+typedef struct {
+    unsigned done;
+    uint32_t drawn_at;  // Stand von HUD_FLUSHED_COUNT bei ihrer letzten Ausgabe, danach ist sie leer
+    bool drawn;
+} HudFaceList;
+
+typedef enum { HUD_LIST_OPAQUE, HUD_LIST_ALPHA, HUD_LISTS } HudListId;
+
+static const struct {
+    uint32_t faces, count;
+} hud_lists[HUD_LISTS] = {{HUD_OPAQUE_FACES, HUD_OPAQUE_COUNT}, {HUD_ALPHA_FACES, HUD_ALPHA_COUNT}};
+
 typedef struct {
     bool active;
-    unsigned pages, opaque_begin, alpha_begin;
+    unsigned pages;
+    HudFaceList list[HUD_LISTS];
     HudSpritePage page[HUD_PLAN_LIMIT];
-    unsigned planned, faces;  // Zähler für das Protokoll (nur gelesen vom Spielthread)
+    unsigned planned, faces, early_faces;  // Zähler für das Protokoll (nur gelesen vom Spielthread)
 } HudFaces;
 
 static struct {
@@ -270,6 +285,15 @@ static bool mapped32(uint32_t address, uint32_t *value)
     return true;
 }
 
+// Kennung, Zahl und erstes Objekt eines Ereignis-Verwalters. Wort für Wort: Liegt der Verwalter über der Grenze zweier Heapstücke, gibt es
+// keine Adresse für alle fünf Wörter am Stück (wie bei der Texturliste, 12.01).
+static bool event_manager(uint32_t list, unsigned index, uint32_t *tag, uint32_t *count, uint32_t *object)
+{
+    uint32_t manager;
+    return mapped32(list + index * 4, &manager) && manager && mapped32(manager, tag) && mapped32(manager + 8, count)
+        && mapped32(manager + 16, object);
+}
+
 // Der Richter ('Jdge') steht in der Liste der Ereignis-Verwalter wie in race_drive.c postrace_judge. Rennen mit HUD:
 // Countdown (Zustand 0), Fahrt (1), Zieleinlauf (2), ein Spieler. Kamerafahrt, Ergebnis und Menüs (3–6) bleiben.
 // Ausnahme Abbau (6): swrObjJdge_Clear (0x45d0b0) setzt ihn bei „Quit Race“/„Restart Race“ und am Ende der Zielfahrt
@@ -281,13 +305,11 @@ static bool hud_race(uint32_t *state, uint32_t *hud_mode)
     uint32_t list, players, judge = 0;
     if (!mapped32(HUD_EVENT_MANAGERS, &list) || !list) return false;
     for (unsigned i = 0; i < 16 && !judge; ++i) {
-        uint32_t manager;
-        const uint32_t *entry;
-        if (!mapped32(list + i * 4, &manager) || !manager || !(entry = race_tick_mapped_read(manager, 5 * sizeof(*entry))))
-            return false;
-        if (entry[0] == HUD_JUDGE_TAG) {
-            if (!entry[2]) return false;
-            judge = entry[4];
+        uint32_t tag, count, object;
+        if (!event_manager(list, i, &tag, &count, &object)) return false;
+        if (tag == HUD_JUDGE_TAG) {
+            if (!count) return false;
+            judge = object;
         }
     }
     if (!judge || !mapped32(judge + JUDGE_FLAGS, state)) return false;
@@ -306,11 +328,9 @@ static void hud_track_teardown(void)
     uint32_t list, judge = 0, state;
     if (!mapped32(HUD_EVENT_MANAGERS, &list) || !list) return;
     for (unsigned i = 0; i < 16 && !judge; ++i) {
-        uint32_t manager;
-        const uint32_t *entry;
-        if (!mapped32(list + i * 4, &manager) || !manager || !(entry = race_tick_mapped_read(manager, 5 * sizeof(*entry))))
-            return;
-        if (entry[0] == HUD_JUDGE_TAG) judge = entry[2] ? entry[4] : 0;
+        uint32_t tag, count, object;
+        if (!event_manager(list, i, &tag, &count, &object)) return;
+        if (tag == HUD_JUDGE_TAG) judge = count ? object : 0;
     }
     if (!judge || !mapped32(judge + JUDGE_FLAGS, &state)) {
         hud.teardown_from_race = false;
@@ -417,17 +437,14 @@ void wide_view_hud_faces_begin(WideHudContext context)
                 .factor_y = (bottom_to - top_to) / height};
         }
     }
-    faces->opaque_begin = opaque;
-    faces->alpha_begin = alpha;
+    faces->list[HUD_LIST_OPAQUE] = (HudFaceList){.done = opaque};
+    faces->list[HUD_LIST_ALPHA] = (HudFaceList){.done = alpha};
     faces->active = faces->pages != 0;
     faces->planned += faces->active;
 }
 
-static unsigned hud_move_faces(const HudFaces *faces, uint32_t base, uint32_t count_address, unsigned begin, bool game_thread)
+static unsigned hud_move_faces(const HudFaces *faces, uint32_t base, unsigned count, unsigned begin, bool game_thread)
 {
-    uint32_t count;
-    if (!mapped32(count_address, &count) || count > HUD_FACE_LIMIT) return 0;
-    if (count < begin) begin = 0;  // Der Cache lief voll und wurde mitten im Bild gezeichnet: der Rest ist neu.
     const uint8_t *records = count > begin ? race_tick_mapped_read(base + begin * HUD_FACE_BYTES, (count - begin) * HUD_FACE_BYTES) : NULL;
     if (!records) return 0;
     unsigned moved = 0;
@@ -470,6 +487,23 @@ static unsigned hud_move_faces(const HudFaces *faces, uint32_t base, uint32_t co
     return moved;
 }
 
+// Verschiebt, was seit dem letzten Aufruf in die Liste kam. drawing: das Spiel gibt sie gerade aus und leert sie danach.
+static unsigned hud_move_new(HudFaces *faces, HudListId id, bool drawing, bool game_thread)
+{
+    HudFaceList *list = &faces->list[id];
+    uint32_t count, flushed = 0;
+    if (!mapped32(hud_lists[id].count, &count) || count > HUD_FACE_LIMIT) return 0;
+    mapped32(HUD_FLUSHED_COUNT, &flushed);
+    if ((list->drawn && flushed != list->drawn_at) || count < list->done) *list = (HudFaceList){0};
+    const unsigned moved = hud_move_faces(faces, hud_lists[id].faces, count, list->done, game_thread);
+    list->done = count;
+    if (drawing) {
+        list->drawn = true;
+        list->drawn_at = flushed;
+    }
+    return moved;
+}
+
 void wide_view_hud_faces_end(WideHudContext context)
 {
     HudFaces *faces = &hud_faces[context];
@@ -478,9 +512,21 @@ void wide_view_hud_faces_end(WideHudContext context)
     // Der Spielthread ist hinter die Bildfunktion gesprungen, Kern 2 zeichnet (ganzes Bild oder HUD-Rest): seine Flächen
     // bearbeitet Kern 2 selbst, im Cache des Spielthreads liegt nichts Neues davon.
     if (context == WIDE_HUD_GAME && race_tick_scene_tail_running()) return;
-    const bool game_thread = context == WIDE_HUD_GAME;
-    faces->faces += hud_move_faces(faces, HUD_OPAQUE_FACES, HUD_OPAQUE_COUNT, faces->opaque_begin, game_thread)
-        + hud_move_faces(faces, HUD_ALPHA_FACES, HUD_ALPHA_COUNT, faces->alpha_begin, game_thread);
+    for (HudListId id = 0; id < HUD_LISTS; ++id) faces->faces += hud_move_new(faces, id, false, context == WIDE_HUD_GAME);
+}
+
+// 12.00 (Punkt 91): Eine Liste fasst 1024 Flächen. Ist sie voll (0x48dba0, 0x48dc40), gibt das Spiel sie mitten im Bild aus. Die
+// Sprites darin standen bis 11.99 noch in 4:3, weil sie erst nach der Bildfunktion verschoben wurden; Zahlen und Minikarte lagen richtig.
+void wide_view_hud_faces_drawing(WideHudContext context, uint32_t face)
+{
+    HudFaces *faces = &hud_faces[context];
+    if (!faces->active || (context == WIDE_HUD_GAME && race_tick_scene_tail_running())) return;
+    for (HudListId id = 0; id < HUD_LISTS; ++id) {
+        if (face - hud_lists[id].faces >= HUD_FACE_LIMIT * HUD_FACE_BYTES) continue;
+        const unsigned moved = hud_move_new(faces, id, true, context == WIDE_HUD_GAME);
+        faces->faces += moved;
+        faces->early_faces += moved;
+    }
 }
 
 // ---- Texte und Minikarte: in den Daten vor der Bildfunktion ----
@@ -701,8 +747,9 @@ static void hud_frame_enter(uc_engine *uc, uint64_t address, uint32_t size, void
         if (hud.racing && report) {
             const HudFaces *game = &hud_faces[WIDE_HUD_GAME], *worker = &hud_faces[WIDE_HUD_WORKER];
             fprintf(report, "hud_wide_race race=%u frames=%u texts_left=%u texts_middle=%u texts_right=%u dots=%u"
-                " sprite_frames=%u/%u sprite_faces=%u/%u restored_late=%u\n", hud.races, hud.frames, hud.texts[0], hud.texts[1],
-                hud.texts[2], hud.dots, game->planned, worker->planned, game->faces, worker->faces, hud.restored_late);
+                " sprite_frames=%u/%u sprite_faces=%u/%u early_faces=%u/%u restored_late=%u\n", hud.races, hud.frames, hud.texts[0], hud.texts[1],
+                hud.texts[2], hud.dots, game->planned, worker->planned, game->faces, worker->faces,
+                game->early_faces, worker->early_faces, hud.restored_late);
         }
         hud.racing = false;
         return;
@@ -713,7 +760,9 @@ static void hud_frame_enter(uc_engine *uc, uint64_t address, uint32_t size, void
         ++hud.races;
         hud.frames = hud.restored_late = hud.dots = 0;
         memset(hud.texts, 0, sizeof(hud.texts));
-        for (unsigned context = 0; context < WIDE_HUD_CONTEXTS; ++context) hud_faces[context].planned = hud_faces[context].faces = 0;
+        for (unsigned context = 0; context < WIDE_HUD_CONTEXTS; ++context) {
+            hud_faces[context].planned = hud_faces[context].faces = hud_faces[context].early_faces = 0;
+        }
     }
     ++hud.frames;
     // Sprites: Plan für den Fall, dass die Bildfunktion hier auf dem Spielthread läuft (sonst bleibt der Cache unverändert

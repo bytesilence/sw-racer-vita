@@ -9,7 +9,10 @@ typedef enum {
     RENDER_TARGET_END, RENDER_TARGET_CLEAR, RENDER_PRESENT, RENDER_TEXTURE_CLOSE, RENDER_TEXTURE_UPLOAD, RENDER_DRAW,
     RENDER_CAPTURE, RENDER_VSYNC, RENDER_MESH_FREE, RENDER_MESH_RETAIN, RENDER_MESH_UPDATE, RENDER_MESH_DRAW,
     RENDER_DEPTH_ENABLE, RENDER_DEPTH_SAMPLE, RENDER_DEPTH_CLOSE, RENDER_DEPTH_PREFETCH, RENDER_STREAM_CLOSE, RENDER_MESH_COLOR, RENDER_WORLD_GPU_FINISH, RENDER_WORLD_BATCH, RENDER_POD_BATCH,
-    RENDER_FACE_LIST, RENDER_POD_HIERARCHY, RENDER_SCENE_SPAN, RENDER_OPERATION_COUNT,
+    RENDER_FACE_LIST, RENDER_POD_HIERARCHY, RENDER_SCENE_SPAN,
+    RENDER_SYNC,  // does nothing; the caller waits until the render thread has come this far
+    RENDER_TEXTURE_ROOM,  // 11.91: free memory of vitaGL for textures, to texture_out; the caller waits
+    RENDER_OPERATION_COUNT,
 } RenderOperation;
 
 typedef struct {
@@ -75,7 +78,7 @@ typedef struct {
     unsigned width, height, vertex_count, count, first_element;
     unsigned world_scene, world_tick;
     bool ordered_scene;
-    bool mesh_colors, depth_linear, screen_hud, tail_list, alpha_list;
+    bool mesh_colors, mesh_positions, depth_linear, screen_hud, tail_list, alpha_list;
     bool side_strips;  // RENDER_PRESENT: the strips beside the 4:3 picture stay black for this picture
     uintptr_t caller;
 } RenderCommand;

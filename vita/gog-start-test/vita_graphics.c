@@ -7,6 +7,7 @@
 #endif
 #if VITA_GOG_RACE_PLAY
 #include "gpu_timing.h"
+#include "invisible_draw.h"
 #include "render_thread.h"
 #endif
 #include "win32_window.h"
@@ -495,8 +496,7 @@ static bool build_color_program(VitaGraphics *graphics, FILE *log, bool from_car
         "      float unit = exp2(floor(log2(p.y)));\n"
         "      float estimate = (1.5 - 0.5 * p.y / unit) / unit;\n"
         "      float w = (2.0 - p.y * estimate) * estimate;\n"
-        "      vec2 ndc = local / p.y + vec2(center.x, -center.y);\n"
-        "      gl_Position = vec4(ndc / w, (1.0 - 2.0 * w * uTrackProjection.w) / w, 1.0 / w);\n"
+        "      gl_Position.z = p.y * (1.0 - 2.0 * w * uTrackProjection.w);\n"
         "    }\n"
         "    vWorldDepth = p.y;\n"
         "    vDiffuse = aDiffuse.bgra;\n"
@@ -618,6 +618,7 @@ static bool build_color_program(VitaGraphics *graphics, FILE *log, bool from_car
             {BLEND_NONE, 0, 0, 0}, {BLEND_REPLACE, 0, 0, 0}, {BLEND_MODULATE, 6, 0, 0}, {BLEND_TEXTURE_ALPHA, 6, 0, 0},
             {BLEND_MODULATE, 0, 0, 0}, {BLEND_MODULATE, 0, 1, 0}, {BLEND_MODULATE, 6, 0, 1}, {BLEND_MODULATE, 0, 0, 1},
             {BLEND_MODULATE, 0, 1, 1}, {BLEND_TEXTURE_ALPHA, 6, 0, 1}, {BLEND_INTENSITY, 6, 0, 0}, {BLEND_INTENSITY, 6, 0, 1},
+            {BLEND_MODULATE, 6, 1, 0}, {BLEND_MODULATE, 6, 1, 1},  // 12.03: fences and grids of the track
         };
         const uint64_t began = sceKernelGetProcessTimeWide();
         for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
@@ -1046,7 +1047,10 @@ static void sample_graphics_stage(void)
 {
     const uint32_t stage = atomic_load_explicit(&game_stage, memory_order_acquire);
     const unsigned frame = ++graphics_frames;
-    if (stage == graphics_stage && frame % 128 != 0) return;
+    // 11.56: a sample holds up the picture on CPU0 for 6 to 10 ms, also in normal play. In a race every 1024th picture instead of every
+    // 128th; the menus keep 128 (menue-bilder.py cuts its sections there).
+    const unsigned every = (stage & 0x100) && !gpu_timing_memory_every_swap() ? 1024 : 128;
+    if (stage == graphics_stage && frame % every != 0) return;
     graphics_stage = stage;
     if (graphics_sample_count == GRAPHICS_SAMPLES) {
         ++graphics_sample_dropped;
@@ -1062,6 +1066,7 @@ static void sample_graphics_stage(void)
     graphics_samples[i].newlib_free = (unsigned)heap.fordblks;
     graphics_samples[i].ram_used = (unsigned)(vglMemTotal(VGL_MEM_RAM) - vglMemFree(VGL_MEM_RAM));
     graphics_samples[i].vram_used = (unsigned)(vglMemTotal(VGL_MEM_VRAM) - vglMemFree(VGL_MEM_VRAM));
+    gpu_timing_note_memory(graphics_samples[i].vram_used, graphics_samples[i].ram_used);
     graphics_samples[i].phy_used = (unsigned)(vglMemTotal(VGL_MEM_PHYCONT) - vglMemFree(VGL_MEM_PHYCONT));
     graphics_samples[i].resident_uploaded = resident_uploaded;
     graphics_samples[i].resident_failed = resident_failed;
@@ -1079,8 +1084,96 @@ static void sample_graphics_stage(void)
     if (visible_memory_report) report_graphics_stage(visible_memory_report, i);
 }
 
+static bool keep_invisible_draws;  // marker invisible-draws-keep (invisible_draw.h)
+// 12.06 (Punkt 97): the game takes the reciprocal of the view depth from one Newton step on an estimate. The result lies up to 1.5 percent behind
+// the exact one, depending on the distance, and it goes into the depth of everything the game draws. Natively drawn parts of the world, the
+// pods and the rooms used the exact value, so what the game drew right in front of them went behind them and back as the distance changed (the
+// glow in the engines of ten pods). They take the same step now (shader mode 3). Marker world-depth-exact: as until 12.05.
+// 12.24 (Punkt 104): only the depth value takes it. Until 12.23 clip w took it as well, and with it the weight of each corner in the texture
+// coordinates: the ground below the pod swam as the camera moved. The game has the same weights, but at corners clipped to the view.
+static bool exact_world_depth;
+
+static float world_shader_mode(bool world_clip, bool reciprocal_depth)
+{
+    return !world_clip ? 1.0f : reciprocal_depth || !exact_world_depth ? 3.0f : 2.0f;
+}
+
+static unsigned invisible_draws;   // counted by the render thread, read after its end
+
+// 11.80, 11.89: the plumes of the own pod before the start (VitaGraphicsState.plume), at any opacity, with and without depth writes, drawn
+// or left out, so that sessions with different markers can be compared. Marker invisible-draw-photos (content: take every Nth of these
+// pictures, default 4; optional second number: only from so many milliseconds after the first one on): small photos of the pictures in
+// which a plume covers much of the screen. Saved in one go afterwards: writing takes seconds, and the flight of the camera would jump.
+enum { UNSEEN_PHOTOS = 24, UNSEEN_FIRST_PHOTO = 9331, UNSEEN_WIDTH = 480, UNSEEN_HEIGHT = 272, UNSEEN_QUIET = 60, UNSEEN_LINES = 24 };
+// In the logs of 10.89 the camera passes the pod for about 100 pictures; the box around the plume covers 41 to 67 percent of the screen
+// then, and 2 to 9 percent afterwards.
+static const float unseen_photo_share = 0.3f;
+static struct {
+    unsigned draws, opacity, left_out;  // in this picture
+    bool depth;
+    float share;
+    unsigned found, pictures, quiet, lines, spacing, large, photos, highest;
+    float largest;
+    uint64_t began, from_us;
+    uint16_t *photo[UNSEEN_PHOTOS];
+} unseen;
+
+static void note_plume_draw(const VitaGraphicsState *state, const VitaGraphicsVertex *vertices, unsigned count, unsigned width,
+    unsigned height)
+{
+    const float share = invisible_draw_share(&vertices->x, sizeof(*vertices), count, -VITA_WIDE_OFFSET, width + VITA_WIDE_OFFSET, height);
+    if (share > unseen.share) unseen.share = share;
+    for (unsigned i = 0; i < count; ++i)
+        if (vertices[i].diffuse >> 24 > unseen.opacity) unseen.opacity = vertices[i].diffuse >> 24;
+    unseen.depth |= state->depth_write;
+    ++unseen.draws;
+}
+
+static void save_unseen_photos(FILE *log);
+static void photograph_unseen(FILE *log, const VitaGraphicsTarget *target);
+
+// Render thread, before a picture is shown.
+static void note_invisible_picture(FILE *log, const VitaGraphicsTarget *target)
+{
+    const unsigned draws = unseen.draws, opacity = unseen.opacity, left_out = unseen.left_out;
+    const bool depth = unseen.depth;
+    const float share = unseen.share;
+    unseen.draws = unseen.opacity = unseen.left_out = 0;
+    unseen.depth = false;
+    unseen.share = 0.0f;
+    if (!draws) {
+        if (!unseen.pictures || ++unseen.quiet < UNSEEN_QUIET) return;
+        if (unseen.lines++ < UNSEEN_LINES)
+            fprintf(log, "invisible_draws=%s end pictures=%u draws=%u largest=%.1f%% highest_opacity=%u\n",
+                keep_invisible_draws ? "kept" : "skipped", unseen.pictures, unseen.found, (double)unseen.largest * 100, unseen.highest);
+        save_unseen_photos(log);
+        unseen.pictures = unseen.found = unseen.quiet = unseen.highest = 0;
+        unseen.largest = 0.0f;
+        return;
+    }
+    const uint64_t now = sceKernelGetProcessTimeWide();
+    if (!unseen.pictures++) {
+        unseen.began = now;
+        if (unseen.lines++ < UNSEEN_LINES)
+            fprintf(log, "invisible_draws=%s begin draws=%u share=%.1f%% opacity=%u\n", keep_invisible_draws ? "kept" : "skipped", draws,
+                (double)share * 100, opacity);
+    }
+    unseen.quiet = 0;
+    unseen.found += draws;
+    if (share > unseen.largest) unseen.largest = share;
+    if (opacity > unseen.highest) unseen.highest = opacity;
+    if (!unseen.spacing || share < unseen_photo_share || now - unseen.began < unseen.from_us || unseen.large++ % unseen.spacing
+        || unseen.photos == UNSEEN_PHOTOS) return;
+    fprintf(log, "invisible_draw_photo id=%u picture=%u ms=%u draws=%u share=%.1f%% opacity=%u depth_write=%u left_out=%u\n",
+        UNSEEN_FIRST_PHOTO + unseen.photos, unseen.pictures, (unsigned)((now - unseen.began) / 1000), draws, (double)share * 100, opacity,
+        depth, left_out);
+    photograph_unseen(log, target);
+    if (unseen.photos == UNSEEN_PHOTOS) save_unseen_photos(log);
+}
+
 void vita_graphics_report_runtime(FILE *log)
 {
+    fprintf(log, "invisible_draws=%s left_out=%u\n", keep_invisible_draws ? "kept" : "skipped", invisible_draws);
     for (unsigned i = 0; i < graphics_sample_count; ++i) {
         const uint32_t stage = graphics_samples[i].stage;
         report_graphics_stage(log, i);
@@ -1300,6 +1393,18 @@ bool vita_graphics_open(VitaGraphics *graphics, FILE *log)
     fputs("gpu_triangle=PASS\n", log);
 #if VITA_GOG_RACE_PLAY
     gpu_timing_start(log);
+    keep_invisible_draws = sceIoRemove("ux0:/data/SW_RACER/invisible-draws-keep.txt") >= 0;
+    exact_world_depth = sceIoRemove("ux0:/data/SW_RACER/world-depth-exact.txt") >= 0;
+    fprintf(log, "world_depth=%s\n", exact_world_depth ? "exact" : "original");
+    FILE *const photos = fopen("ux0:/data/SW_RACER/invisible-draw-photos.txt", "rb");
+    if (photos) {
+        unsigned from_ms = 0;
+        if (fscanf(photos, "%u %u", &unseen.spacing, &from_ms) < 1 || !unseen.spacing) unseen.spacing = 4;
+        unseen.from_us = from_ms * UINT64_C(1000);
+        fclose(photos);
+        sceIoRemove("ux0:/data/SW_RACER/invisible-draw-photos.txt");
+        fprintf(log, "invisible_draw_photos=armed spacing=%u from_ms=%u\n", unseen.spacing, from_ms);
+    }
     if (sceIoRemove("ux0:/data/SW_RACER/visible-memory-trace.txt") >= 0) visible_memory_report = log;
     if (sceIoRemove("ux0:/data/SW_RACER/render-audit.txt") >= 0) {
         render_audit = calloc(1, sizeof(*render_audit));
@@ -1417,7 +1522,7 @@ bool vita_graphics_present(VitaGraphics *graphics, FILE *log, const uint16_t *pi
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, pixels);
     }
     bool shown = present_texture(graphics, graphics->screen_texture, width, height, false, 0);
-    if (new_size || !shown) {
+    if (log && (new_size || !shown)) {  // no log: a picture of the start films, on the render thread
         fprintf(log, "gpu_surface=%ux%u texture=%" PRIu32 " presented=%u\n",
             width, height, graphics->screen_texture, (unsigned)shown);
     }
@@ -1611,6 +1716,13 @@ bool vita_graphics_texture_upload(uint32_t *texture, VitaPixelFormat format, con
 }
 
 #if VITA_GOG_RACE_PLAY
+uint32_t vita_graphics_texture_room(void)
+{
+    if (!render_thread_producer()) return (uint32_t)vglMemFree(VGL_MEM_VRAM);
+    uint32_t room = 0;
+    return render_thread_run((RenderCommand){.operation = RENDER_TEXTURE_ROOM, .texture_out = &room}) ? room : 0;
+}
+
 enum { DEPTH_ATLAS_HEIGHT = 32 };
 static VitaGraphicsTarget depth_atlas;
 static struct {
@@ -2267,6 +2379,7 @@ bool vita_graphics_target_present(const VitaGraphics *graphics, FILE *log, const
 #if VITA_GOG_RACE_PLAY
     if (render_audit) render_audit->count = 0;
     if (watch_enabled) flicker_watch(watch_log, target, width, height);
+    note_invisible_picture(log, target);
 #endif
     // The wide target covers the whole screen; a reduced render size is stretched to
     // it (its ratio differs from 960:544 by under one percent).
@@ -2364,6 +2477,71 @@ void vita_graphics_set_vsync(FILE *log, bool enabled)
     fprintf(log, "video_vita_vsync saved=%u effective=%u\n", (unsigned)enabled, (unsigned)effective);
 }
 
+// The number all photos of a session share in their names.
+static uint64_t photo_session(void)
+{
+    static uint64_t session;
+    if (!session) session = sceKernelGetSystemTimeWide();
+    return session;
+}
+
+static void photograph_unseen(FILE *log, const VitaGraphicsTarget *target)
+{
+    const unsigned width = target->pixel_width, height = target->pixel_height;
+    uint16_t *const photo = malloc(UNSEEN_WIDTH * UNSEEN_HEIGHT * sizeof(*photo));
+    uint8_t *const pixels = photo && target->wide && width && height ? malloc((size_t)4 * width * height) : NULL;
+    if (!pixels) {
+        fprintf(log, "invisible_draw_photo_error=%s\n", target->wide ? "memory" : "target");
+        free(photo);
+        unseen.spacing = 0;
+        return;
+    }
+    GLint framebuffer;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+    glFinish();
+    glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    for (unsigned y = 0; y < UNSEEN_HEIGHT; ++y) {
+        for (unsigned x = 0; x < UNSEEN_WIDTH; ++x) {
+            const uint8_t *const at = pixels + 4 * ((size_t)(y * height / UNSEEN_HEIGHT) * width + x * width / UNSEEN_WIDTH);
+            photo[y * UNSEEN_WIDTH + x] = (uint16_t)((at[0] >> 3) << 11 | (at[1] >> 2) << 5 | at[2] >> 3);
+        }
+    }
+    free(pixels);
+    unseen.photo[unseen.photos++] = photo;
+}
+
+static void save_unseen_photos(FILE *log)
+{
+    unsigned saved = 0, waiting = 0;
+    for (unsigned i = 0; i < unseen.photos; ++i) {
+        uint16_t *const photo = unseen.photo[i];
+        if (!photo) continue;
+        ++waiting;
+        unseen.photo[i] = NULL;
+        char path[128];
+        snprintf(path, sizeof(path), "uma0:/Transfer/SW_RACER/racer-original-%" PRIu64 "-%04u.ppm", photo_session(),
+            UNSEEN_FIRST_PHOTO + i);
+        FILE *const image = fopen(path, "wb");
+        bool good = image && fprintf(image, "P6\n%u %u\n255\n", UNSEEN_WIDTH, UNSEEN_HEIGHT) > 0;
+        for (unsigned y = UNSEEN_HEIGHT; good && y > 0; --y) {
+            uint8_t row[3 * UNSEEN_WIDTH];
+            for (unsigned x = 0; x < UNSEEN_WIDTH; ++x) {
+                const uint16_t color = photo[(y - 1) * UNSEEN_WIDTH + x];
+                row[3 * x] = (uint8_t)((color >> 11) * 255 / 31);
+                row[3 * x + 1] = (uint8_t)((color >> 5 & 63) * 255 / 63);
+                row[3 * x + 2] = (uint8_t)((color & 31) * 255 / 31);
+            }
+            good = fwrite(row, 1, sizeof(row), image) == sizeof(row);
+        }
+        good = (!image || fclose(image) == 0) && good;
+        saved += good;
+        free(photo);
+    }
+    if (waiting) fprintf(log, "invisible_draw_photos=saved count=%u of=%u first=%u\n", saved, waiting, UNSEEN_FIRST_PHOTO);
+}
+
 void vita_graphics_capture_frame(FILE *log, const VitaGraphicsTarget *target,
     unsigned width, unsigned height, unsigned frame)
 {
@@ -2374,10 +2552,8 @@ void vita_graphics_capture_frame(FILE *log, const VitaGraphicsTarget *target,
         return;
     }
 #endif
-    static uint64_t session;
-    if (!session) session = sceKernelGetSystemTimeWide();
     char name[64];
-    snprintf(name, sizeof(name), "racer-original-%" PRIu64 "-%04u", session, frame);
+    snprintf(name, sizeof(name), "racer-original-%" PRIu64 "-%04u", photo_session(), frame);
     report_audit_frame(log, frame);
     capture_target(log, target, width, height, name, NULL, frame);
     if (shader_photo_pairs && frame >= 9501 && frame <= 9599) shader_uber_frame = true;
@@ -2985,8 +3161,7 @@ bool vita_graphics_draw_mesh_range(const VitaGraphics *graphics, const VitaGraph
     bind_color_uniforms(graphics, width, height, state->texture ? state->texture_blend : 0, state->alpha_func, state->alpha_ref,
         state);
     if (!last || projection->world_clip != last->world_clip || projection->reciprocal_depth != last->reciprocal_depth) {
-        const int mode = !projection->world_clip ? 1 : projection->reciprocal_depth ? 3 : 2;
-        set_color_uniform1(CU_TRACK_WORLD, (float)mode);
+        set_color_uniform1(CU_TRACK_WORLD, world_shader_mode(projection->world_clip, projection->reciprocal_depth));
     }
     if (!last || projection->world_clip != last->world_clip || projection->far_plane != last->far_plane) {
         set_color_uniform1(CU_WORLD_FAR, projection->world_clip ? projection->far_plane : 0);
@@ -3022,7 +3197,7 @@ void vita_graphics_world_batch_begin(const VitaGraphics *graphics, unsigned widt
 {
     bind_color_uniforms(graphics, width, height, 0, 0, 0, NULL);
     const float values[] = {projection->focal, projection->center[0], projection->center[1], projection->near_plane};
-    set_color_uniform1(CU_TRACK_WORLD, projection->reciprocal_depth ? 3 : 2);
+    set_color_uniform1(CU_TRACK_WORLD, world_shader_mode(true, projection->reciprocal_depth));
     set_color_uniform1(CU_WORLD_FAR, projection->far_plane);
     set_color_uniform2(CU_WORLD_UV_BIAS, 0.0f, 0.0f);
     set_color_uniform(CU_TRACK_ROWS, projection->rows);
@@ -3063,6 +3238,15 @@ bool vita_graphics_update_mesh_colors(const VitaRetainedMesh *mesh, const uint32
     return mesh->colors && upload_color_stream(mesh->colors, colors, count);
 }
 
+// As the colour stream: VitaGL keeps the former memory until its last draw is done.
+static bool upload_mesh_vertices(GLuint buffer, const VitaGraphicsVertex *vertices, unsigned count)
+{
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    glBufferData(GL_ARRAY_BUFFER, count * sizeof(*vertices), vertices, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return glGetError() == GL_NO_ERROR;
+}
+
 bool vita_graphics_update_mesh_vertices(VitaRetainedMesh *mesh, const VitaGraphicsVertex *vertices, unsigned count)
 {
 #if VITA_GOG_RACE_PLAY
@@ -3072,10 +3256,19 @@ bool vita_graphics_update_mesh_vertices(VitaRetainedMesh *mesh, const VitaGraphi
     }
 #endif
     if (mesh->colors) return upload_mesh_colors(mesh->colors, vertices, count);
-    glBindBuffer(GL_ARRAY_BUFFER, mesh->vertices);
-    glBufferData(GL_ARRAY_BUFFER, count * sizeof(*vertices), vertices, GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    return glGetError() == GL_NO_ERROR;
+    return upload_mesh_vertices(mesh->vertices, vertices, count);
+}
+
+bool vita_graphics_update_mesh_positions(const VitaRetainedMesh *mesh, const VitaGraphicsVertex *vertices, unsigned count)
+{
+    if (!mesh->count || count != mesh->vertex_count) return false;
+#if VITA_GOG_RACE_PLAY
+    if (render_thread_producer()) {
+        return render_thread_run((RenderCommand){.operation = RENDER_MESH_UPDATE, .read_mesh = *mesh, .mesh_positions = true,
+            .vertices = vertices, .vertex_count = count, .caller = (uintptr_t)__builtin_return_address(0)});
+    }
+#endif
+    return upload_mesh_vertices(mesh->vertices, vertices, count);
 }
 #endif
 
@@ -3091,6 +3284,16 @@ bool vita_graphics_draw(const VitaGraphics *graphics, const VitaGraphicsState *s
 #endif
 #if VITA_GOG_RACE_PLAY
     if (render_audit) audit_draw(state, vertices, vertex_count, indices, count, NULL, false);
+    if (state->plume) note_plume_draw(state, vertices, vertex_count, width, height);
+    // Only draws that write depth are looked at: the others change nothing and are rare.
+    if (state->blend && state->depth_write && invisible_draw(true, state->src_blend, state->dst_blend,
+            state->texture ? state->texture_blend : 0, &vertices->diffuse, sizeof(*vertices), vertex_count)) {
+        if (!keep_invisible_draws) {
+            ++invisible_draws;
+            unseen.left_out += state->plume;
+            return true;
+        }
+    }
 #elif !VITA_GOG_TRACK_CACHE
     (void)vertex_count;
 #endif

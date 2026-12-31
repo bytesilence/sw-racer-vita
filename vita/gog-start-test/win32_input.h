@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <unicorn/unicorn.h>
 #if VITA_GOG_RACE_PLAY
 #include <psp2/ctrl.h>
@@ -75,6 +76,7 @@ void win32_input_after_finish(bool after_finish);  // the cross button is the th
 void win32_input_capture(const SceCtrlData *pad);
 void win32_input_capture_stop(void);
 void win32_input_drop_presses(Win32Input *input);
+void win32_input_menu_shown(Win32Input *input, FILE *log);  // the first picture of the menu: from now on its buttons count
 bool win32_input_keeps_stick(void);  // false: marker menu-stick-live
 uint32_t win32_input_menu_directions(uint32_t *held);  // D-pad buttons, also for the stick; the result: pressed since the last call
 #endif

@@ -82,6 +82,7 @@ typedef struct {
     bool indexed_wave_opens, measure_wave_io;
     bool wave_headers_read, block_cache_off;
     bool async_effects;  // 11.03: race effects, not only voices, load on the voice worker (marker race-sfx-sync: off)
+    bool async_outside_race;  // 11.90: before the start and behind the times as well (marker flight-voice-old: off)
 } Win32Files;
 
 typedef struct {

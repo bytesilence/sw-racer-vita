@@ -62,15 +62,31 @@ static void unlock_stream(FILE *file)
 }
 
 // Normal play (09.96): these lines come with every picture, 2 KB together or almost 300 MB per hour. In the race the log keeps them
-// for the first 64 pictures and for every 64th; race_track_sample with the time of each picture stays. The tests keep everything.
-enum { DETAIL_PICTURES = 64 };
-static bool play_log;
+// for the first 64 pictures and for every 64th; race_track_sample with the time of each picture stays.
+// 11.56: the tests too, and the lines only they write (3 KB per picture, formatted on the game thread and on CPU2). render_frame stays
+// there, it comes after the race. Marker log-every-picture: every line, as until 11.55.
+// 11.87: normal play keeps them for the first eight pictures of a race only, and not in the camera flight. race_track_sample comes with
+// every 64th picture (race_drive.c). Marker log-full: as a test.
+enum { DETAIL_PICTURES = 64, PLAY_PICTURES = 8 };
+static bool play_log, thin_log;
 static atomic_bool picture_detail = true;
 
 void race_report_play(bool on)
 {
     play_log = on;
+    atomic_store_explicit(&picture_detail, !on, memory_order_relaxed);
     if (stream) fprintf(stream, "race_report_play=%u\n", on);
+}
+
+void race_report_thin(bool on)
+{
+    thin_log = on;
+    if (stream) fprintf(stream, "race_report_picture_lines=%s\n", play_log ? "first" : on ? "every_64th" : "all");
+}
+
+bool race_report_picture_lines(void)
+{
+    return !(play_log || thin_log) || atomic_load_explicit(&picture_detail, memory_order_relaxed);
 }
 
 static bool picture_line(const char *format)
@@ -80,19 +96,30 @@ static bool picture_line(const char *format)
         LINE("world_catalog_scene "), LINE("world_cpu2_frame "), LINE("world_cpu2_submit "), LINE("world_partial_frame "),
         LINE("world_pod_selection "), LINE("world_coarse_pods tick="), LINE("world_coarse_player tick="),
         LINE("world_coarse_pod_draws "), LINE("race_tick=%s"), LINE("face_list_producer "), LINE("race_scene_parallel_consumer "),
-        LINE("render_frame="),
+        LINE("world_cull_frame "), LINE("mesh_transform_frame "), LINE("mesh_transform_range "), LINE("mesh_transform_profile="),
+        LINE("mesh_face_batch_frame "), LINE("mesh_face_profile "), LINE("spline_matrix_frame "), LINE("spline_matrix_rejected="),
+        LINE("face_pack_frame "), LINE("face_list_batch_frame "), LINE("face_geometry_frame "), LINE("model_color_frame "),
+        LINE("native_affine_frame "), LINE("collision_batch_frame "),
+        LINE("render_frame="),  // the last one: only in normal play
 #undef LINE
     };
-    for (unsigned i = 0; i < sizeof(lines) / sizeof(*lines); ++i)
+    const unsigned count = sizeof(lines) / sizeof(*lines) - !play_log;
+    for (unsigned i = 0; i < count; ++i)
         if (!strncmp(format, lines[i].text, lines[i].length)) return true;
     return false;
+}
+
+void race_report_driving(bool driving)
+{
+    if (thin_log && !driving) atomic_store_explicit(&picture_detail, true, memory_order_relaxed);
 }
 
 // The cookie lock protects the RAM ring after stdio has assembled a write.
 // Take a separate lock before touching the FILE buffer from any producer.
 int __wrap_fprintf(FILE *file, const char *format, ...)
 {
-    if (play_log && file == stream && !atomic_load_explicit(&picture_detail, memory_order_relaxed) && picture_line(format)) return 0;
+    if ((play_log || thin_log) && file == stream && !atomic_load_explicit(&picture_detail, memory_order_relaxed)
+            && picture_line(format)) return 0;
     if (!lock_stream(file)) return -1;
     va_list arguments;
     va_start(arguments, format);
@@ -342,7 +369,8 @@ void race_report_begin(void)
 bool race_report_track(unsigned frame, int lap, unsigned progress, int node, unsigned segment,
     uint64_t at_us, uint64_t frame_us)
 {
-    atomic_store_explicit(&picture_detail, frame <= DETAIL_PICTURES || frame % DETAIL_PICTURES == 0, memory_order_relaxed);
+    atomic_store_explicit(&picture_detail, play_log ? frame <= PLAY_PICTURES : frame <= DETAIL_PICTURES || frame % DETAIL_PICTURES == 0,
+        memory_order_relaxed);
     if (!in_race || !memory) return false;
     if (mark_count < MAX_MARKS) {
         marks[mark_count++] = (TrackMark){at_us, frame_us, frame, progress, segment, gpu_timing_game_frame(), lap, node};

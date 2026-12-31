@@ -3,12 +3,15 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 uint32_t pack_opaque_face_color(const float rgba[4], const float bias[4], int32_t lighting);
 uint32_t pack_translucent_face_color(const float rgba[4], const float bias[4], int32_t lighting, double alpha);
 #if VITA_GOG_RACE_PLAY
 void face_pack_set_neon(bool enabled);
 void face_pack_set_color_limit(bool enabled);
+void face_pack_set_scalar(bool enabled);
+void face_pack_vertices_report(FILE *log);
 unsigned face_pack_neon_vertices(void);
 bool face_pack_neon_enabled(void);
 #endif

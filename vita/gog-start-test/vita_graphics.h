@@ -90,6 +90,7 @@ typedef struct {
     uint32_t fog_color;
     float fog_start, fog_end;
     bool depth_test, depth_write, blend;
+    bool plume;  // the exhaust of the own pod before the start: only for the photos of vita_graphics.c, changes nothing in the picture
 } VitaGraphicsState;
 
 bool vita_graphics_open(VitaGraphics *graphics, FILE *log);
@@ -104,6 +105,9 @@ void vita_graphics_target_close(VitaGraphicsTarget *target);
 void vita_graphics_texture_close(uint32_t texture);
 bool vita_graphics_texture_upload(uint32_t *texture, VitaPixelFormat format, const void *pixels,
     unsigned width, unsigned height);
+#if VITA_GOG_RACE_PLAY
+uint32_t vita_graphics_texture_room(void);  // bytes free for textures, after everything the game thread asked for before
+#endif
 bool vita_graphics_target_begin(const VitaGraphicsTarget *target, unsigned width, unsigned height);
 bool vita_graphics_target_end(void);
 #if VITA_GOG_RACE_PLAY
@@ -188,6 +192,8 @@ bool vita_graphics_retain_static_mesh(VitaRetainedMesh *mesh, const VitaGraphics
 bool vita_graphics_retain_colored_mesh(VitaRetainedMesh *mesh, const VitaGraphicsVertex *vertices, unsigned count,
     const uint16_t *indices, unsigned elements, bool colors);
 bool vita_graphics_update_mesh_vertices(VitaRetainedMesh *mesh, const VitaGraphicsVertex *vertices, unsigned count);
+// 11.63: new positions for a mesh with a colour stream of its own; the function above then only takes the colours.
+bool vita_graphics_update_mesh_positions(const VitaRetainedMesh *mesh, const VitaGraphicsVertex *vertices, unsigned count);
 bool vita_graphics_mesh_colors_possible(unsigned vertex_count);
 bool vita_graphics_update_mesh_colors(const VitaRetainedMesh *mesh, const uint32_t *colors, unsigned count);
 bool vita_graphics_mesh_batch_begin(void);

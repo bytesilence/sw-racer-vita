@@ -2,12 +2,16 @@
 #include "thread_load.h"
 #include "world_renderer.h"
 #include "core3_helper.h"
+#include "frame_image.h"
+#include "race_report.h"
 #include "race_view_serial.h"
 #include "stat_clock.h"
 
 #include "clip_geometry.h"
 #include "gog_start.h"
 #include "face_pack.h"
+#include "menu_order.h"
+#include "mesh_joint.h"
 #include "mesh_transform.h"
 #include "race_tick.h"
 #include "static_track.h"
@@ -33,15 +37,17 @@
 enum {
     CAMERA_REF = 0x00df7f2c, PROJECT_SQUARE = 0x00490310, TRACK_ROOT = 0x00e287ec,
     TRACK_GROUP = 0x3064, BRANCH = 0x5064, SELECTOR = 0x5065, LOD = 0x5066,
-    TRANSFORM = 0xd064, PIVOT = 0xd065,
+    TRANSFORM = 0xd064, PIVOT = 0xd065, COMPUTED = 0xd066,
     POD_ROOT = 0x00e27800, LOD_THRESHOLD = 0x004acc9c, SCENE_LIGHT_MODE = 0x00df7cf0, HANGAR_POD_TABLE = 0x00e2993c,
     MATERIAL_CEL_COUNT = 0x88, MATERIAL_CURRENT_CEL = 0x8c, MATERIAL_TEXTURES = 0x90,
     SYSTEM_TEXTURE_SIZE = 0x94, SYSTEM_TEXTURE_SOURCE = 0x7c,
     MIRROR_MODE = 0x00ecc434, SCENE_FACE_FLAGS = 0x00df7f18, SCENE_DRAW_MODE = 0x0050c530,
     LIVE_LIGHT_MODE = 0x00df7efc, LIVE_LIGHT_FLAGS = 0x00ecc438, MAX_FRAME_COLORS = 32768, MAX_ALPHA_FACES = 512,
     MAX_CHILDREN = 64, MAX_LEVELS = 24, MAX_VISITS = 4096,
-    MAX_MESHES = 1024, MAX_POINTS = 512, MAX_ELEMENTS = MAX_POINTS * 3, MAX_GROUPS = 256, MAX_NATIVE_MESHES = 512,
-    WALLS_PER_MESH = 2, MAX_SCENE_WALLS = 24, MAX_CATALOG_VIEWS = 4,
+    MAX_MESHES = 2048, MAX_POINTS = 512, MAX_ELEMENTS = MAX_POINTS * 3, MAX_GROUPS = 512, MAX_NATIVE_MESHES = 1024,
+    // 12.03 (Punkt 92): twice the room, the catalog of Ando Prime Centrum was full (177 meshes went the old way). Every course has one
+    // catalog for all views, so two instead of four of them keep the memory as it was.
+    WALLS_PER_MESH = 2, MAX_SCENE_WALLS = 24, MAX_CATALOG_VIEWS = 2,
     TRACK_TREE_NODES = 768, TRACK_TREE_EDGES = 2048, TRACK_TREE_LOOKUP = 1024, TRACK_BRANCH_LIMIT = 512,
     TRACK_ANIMATION_COUNT = 0x0050b5ec, TRACK_ANIMATIONS = 0x00e9edc0, TRACK_ANIMATION_CAPACITY = 300,
     ANIMATION_KIND = 0x100, ANIMATION_TARGET = 0x124,
@@ -82,7 +88,7 @@ typedef struct {
 typedef struct {
     uint32_t first_tick, tick;
     float at[3];  // the first one of this picture
-    bool pair;
+    bool mirrored, pair;
 } PodPlacement;
 
 typedef struct {
@@ -120,12 +126,24 @@ typedef struct {
     uint32_t origin, origin_texture, serial, decoded_frame;
     uint8_t menu_redecodes;
     uint32_t menu_color_inputs;  // 10.59: inputs of 0x432b80 at the signature (menu_mesh_signature)
+    // 11.63: the joint points in the buffer (menu_joint_update), as moved by this matrix.
+    bool joint_placed;
+    float joint_matrix[12];
 } ResidentMesh;
 
 static uc_engine *guest;
 static Win32Draw *draw;
 static FILE *report;
-static ResidentMesh cache[MAX_MESHES];
+// 11.95: 2048 slots instead of 1024. The meshes of a course (up to 750) and the pods of a race (530 to 710 slots) share the cache. On
+// Ando Prime Centrum and Zugga Challenge it ran full: a new mesh was refused after a look at all 1024 slots, in every picture again, and
+// a pod with a refused mesh went to the original (Centrum: all eleven, 42.7 ms per picture). An entry now lies at most
+// MESH_CACHE_PROBES slots behind its home, so a full cache would cost a short search only. On the heap: a test build has 1 MB of user
+// memory left in the second race, the heap 19 MB. cache_slots is a power of two, 0 without memory: then the original draws all of it.
+// Marker mesh-cache-small: 1024 slots, searched to the end, as until 11.94.
+enum { MESH_CACHE_SMALL = 1024, MESH_CACHE_PROBES = 256 };
+static ResidentMesh *cache;
+static unsigned cache_slots, cache_probes, cache_shift;
+static unsigned cache_refused, cache_farthest;  // since the last release: meshes without a slot, most slots between home and entry
 // 11.21 (Punkt 61): advances whenever an existing slot is cleared or taken over (race load, menu slots); see PodMemo.
 static uint32_t cache_epoch = 1;
 // 10.73: corner lists of the lit pod meshes per cache slot, see light_corner_points.
@@ -135,8 +153,19 @@ typedef struct {
     uint32_t *face_xyz, *face_count;
     uint16_t *point;
 } LightCorners;
-static LightCorners light_corners[MAX_MESHES];
+static LightCorners *light_corners;
 static unsigned light_corner_builds, light_corner_checks, light_corner_mismatches;
+// 12.03 (Punkt 92): track meshes whose texture has holes (render mode c8104979: fences, grids, railings, bridge floors; 8.9 % of all track
+// faces) are drawn from the catalog as well. Where a picture was slow, 600 to 950 faces went the old way on CPU2, 14 to 20 us each. The game
+// draws them like opaque ones (depth test and depth write, 0x432e3d) and only lets the holes out (alpha test against 0), so the order matters
+// for the soft rim of a hole only. They come after the opaque track and the opponents, where the old way has them too.
+// Marker world-cutout-old: the old way. c8112078 (opaque, soft edges on the N64) is plain opaque here; marker world-edge-old.
+static bool cutout_old, edge_old;
+static unsigned cutout_meshes, cutout_faces;  // retained since the last release
+static inline bool cutout_state(const VitaGraphicsState *state)
+{
+    return state->blend && state->depth_write && state->alpha_func == 6;
+}
 static WorldGroup replaced[MAX_GROUPS];
 typedef struct {
     uint32_t group, mesh, original_mesh, material, object;
@@ -146,7 +175,9 @@ typedef struct {
     WorldSceneBox original_bounds;
     const ResidentMesh *resident;
     unsigned elements, first_color, colors, catalog_index, source_slot, pose;
+    unsigned joint;  // 11.63: menu_joints index + 1, 0 none
     bool bypassed, raw, translucent, player, deferred;
+    uint8_t menu_group;  // 11.92, see menu_order.h
 } NativeMesh;
 static NativeMesh native_mesh[MAX_NATIVE_MESHES];
 
@@ -285,6 +316,7 @@ static WorldPodEffectsReplay pod_effects_replay;
 static bool legacy_player_effects;
 static const unsigned player_effect_parts[] = {6, 7, 8, 9, 0x43, 0x44, 0x45, 0x46};
 static uint32_t player_effect_nodes[sizeof(player_effect_parts) / sizeof(*player_effect_parts)];
+static bool plume_depth_old;  // 11.89, marker plume-depth-old, see note_plumes
 _Static_assert(sizeof(player_effect_parts) / sizeof(*player_effect_parts) == WORLD_VIEW_PLAYER_EFFECTS,
     "The view handoff carries the original effect roots");
 static unsigned player_effect_entries, skipped_exhaust_branches;
@@ -406,9 +438,10 @@ static bool partial_near_watch;
 // at the end of the scene, before the lists the viewport draws after it (world_renderer_end).
 enum { MENU_REASON_TRANSLUCENT, MENU_REASON_TEXTURE, MENU_REASON_DECODE, MENU_REASON_CAPACITY, MENU_REASON_COLORLESS,
     MENU_REASON_POD_UNLIT, MENU_REASON_ANIMATED, MENU_REASON_LIGHTING, MENU_REASON_RELIGHT, MENU_REASON_NODE_TYPE,
-    MENU_REASON_EFFECT, MENU_REASON_SETTINGS, MENU_REASON_LIMIT, MENU_REASON_STALE, MENU_REASON_SHARED, MENU_REASON_COUNT };
+    MENU_REASON_EFFECT, MENU_REASON_SETTINGS, MENU_REASON_LIMIT, MENU_REASON_STALE, MENU_REASON_SHARED, MENU_REASON_JOINT,
+    MENU_REASON_COUNT };
 static const char *const menu_reason_names[MENU_REASON_COUNT] = {"translucent", "texture", "decode", "capacity", "colorless",
-    "pod_unlit", "animated", "lighting", "relight", "node_type", "effect", "settings", "limit", "stale", "shared"};
+    "pod_unlit", "animated", "lighting", "relight", "node_type", "effect", "settings", "limit", "stale", "shared", "joint"};
 enum { MENU_WHOLE_SLOTS = 4096, MENU_GROUP_CHILDREN = 256, MENU_VISITS = 4096, MENU_REUSE_FRAMES = 8, MENU_FULL_PROBES = 48 };
 static bool menu_models_on, menu_models_scene, menu_walk, menu_walk_in_pod, menu_static_decoding;
 // 11.29 (Punkt 44/19; default since 11.32, marker menu-models-racer-off): the vehicle selection (screen 9) as a menu-models scene: room, figure and the other
@@ -421,6 +454,22 @@ static bool menu_models_racer;
 // Marker menu-light-set-original: nodes with a light set of their own (setting 4) stay with the original, see walk_coarse_pod_node.
 // Marker menu-models-splash-off: the way into the vehicle selection (screen 18) without menu models.
 static bool menu_room_original, menu_light_set_original, menu_models_splash;
+// 11.63 (Punkt 62): meshes that belong to two parts of a figure (mesh_joint.h): the neck of the dewback in the hangar, Anakin's waist,
+// the limbs of most pilots. Until 11.62 all their points followed one part: gaps and bent faces. menu_places: the matrix of each mesh
+// group the walk has passed in this scene, by its address; the other part of a joint always comes first in the tree (297 such meshes in
+// 26 models of the game, all with a group). menu_joint_refused: the original draws a joint of this root, so it has to visit all groups
+// of the root itself: it takes the matrix from the other group (+34). Marker menu-joints-off: as until 11.62.
+enum { MENU_PLACES = 1024, MENU_JOINTS = 256 };
+static bool menu_joints_on = true, menu_joint_refused;
+static struct {
+    uint32_t node, scene;
+    float matrix[12];
+} menu_places[MENU_PLACES];
+static struct {
+    unsigned points;
+    float relative[12];
+} menu_joints[MENU_JOINTS];
+static unsigned menu_joint_count;
 // 11.39: rdCache_Flush (0x48dce0) opens the D3D scene only when the original's face list is not empty, and the native meshes of a menu
 // scene go out with its first draw. Until 11.38 the room was always in that list. menu_faces_after: the last picture of this screen
 // visit had faces after its scene (text, panels). Without them the first mesh group stays with the original (menu_models_node).
@@ -430,10 +479,28 @@ enum { MENU_UNOPENED_SCENES = 64 };
 static bool menu_faces_after, menu_draw_due;
 static uint32_t menu_end_faces, menu_end_flushed;
 static unsigned menu_unopened;
+// 11.92 (point 83): the native meshes of a menu scene around the ground shadows of the original (menu_order.h). From 10.50 on all of
+// them went out ahead of the original's draws, so the shadow of the displayed pod lay on the pod (0.75 of its brightness) wherever the
+// camera saw both at one place. menu_order_live: a menu scene with shadows is being drawn; menu_order_most: its last group with native
+// meshes. Marker menu-order-off: as until 11.91.
+static bool menu_order_on = true, menu_order_live;
+static unsigned menu_order_most;
 // 11.30 (Punkt 44): marker menu-walk-timing: the walk's parts per scene (menu_models_timing; each part costs ≈ 1.8 µs per clock read);
 // marker menu-signature-fnv: the menu signature with the serial FNV hash of 10.56 instead of the NEON lanes (same use: a signature is
 // only ever compared with one of the same function).
 static bool menu_walk_timing, menu_signature_fnv;
+// 11.93 (point 84): the signature reads all points and colours of a mesh, ≈ 15 µs each, ≈ 5 of the 12 ms of the walk on the upgrades.
+// In a calm picture it is due for every eighth mesh only, in turn by the cache slot. All meshes are checked for MENU_CHECK_PICTURES
+// pictures after anything that can bring other data: a new visit of the screen, a break, another pod, a mesh decoded anew (so also
+// after a load, which gives all of them a new generation), a change found (menu_check_soon). A mesh at once: its first use, a gap in its
+// use, another state (menu_mesh_state). The check values of menu_origin stay in every picture. Marker menu-check-every-picture: all
+// meshes in every picture, as until 11.92.
+enum { MENU_CHECK_PICTURES = 8, MENU_CHECK_BREAK_US = 250000, MENU_CHECK_LINES = 8 };
+static bool menu_check_rare = true;
+static unsigned menu_check_left;  // pictures that still check all meshes
+static bool menu_check_break;  // this one is the first after a break
+static uint32_t menu_check_state[MAX_MESHES], menu_check_frame[MAX_MESHES];  // per cache slot: state and scene of the last check
+static uint32_t menu_check_pod;
 // 11.31 (Punkt 44/27): the vertex light of the menu models and of the vehicle selection's preview pod on the helper thread (core 3),
 // as the own pod's in the race since 11.14 (pod_light_queue); every 64th scene synchronous, the colours are taken and uploaded when
 // the native meshes go out (flush_coarse_pods). Marker menu-light-sync: synchronous as until 11.30.
@@ -477,6 +544,9 @@ static struct {
     unsigned stage_calls, sig_words, relight_queued;  // relight_queued: 11.31, on the helper
     unsigned pending_nodes, light_sets_walked, kept_nodes;  // 11.39, see menu_models_node and walk_coarse_pod_node
     unsigned wide_nodes;  // 11.41, see menu_models_node
+    unsigned joints, joint_uploads;  // 11.63, see menu_places
+    unsigned order_groups, order_end, order_full, shadows, shadow_after_pod;  // 11.92, see menu_order_live
+    unsigned checks, check_skips, check_all, check_late, check_late_most, check_late_lines;  // 11.93, see menu_check_content
     const char *reject_reason;
 } menu_stats;
 // 09.04 diagnostic (marker preview-trace): what a native preview pod in the vehicle selection needs (point 10).
@@ -575,6 +645,14 @@ static uint32_t native_order_node = UINT32_MAX, native_order_position, native_or
 static bool native_order_placed;
 static unsigned native_order_holds;
 static void note_native_order(void);
+static bool single_parts_off, single_glow_off, single_fixed_off;  // markers, see place_single
+static bool single_dust_native;  // marker single-dust-native: the ground dust as from 12.11 to 12.21, see single_texture
+static uint32_t pod_root_stack;  // stack of the game at the pod root, 0: before it
+static bool pod_root_left;       // the walk is behind the pods
+static uint32_t computed_stack;  // stack of the game at the node 0xd066 the walk is below, 0: none
+static void reset_single_parts(void);
+static void begin_single_parts(void);
+static bool flush_sky(Win32Device3 *device);
 // Pod meshes take the game's vertex light intensities (aLightIntensities) as the original faces do; the
 // marker pod-colors-white keeps the earlier static vertex colors and the white unlit path.
 static bool decoding_pod_light, pod_colors_white;
@@ -611,7 +689,7 @@ static unsigned order_flush_reason;
 // cache batch holding a face from there on (marker pod-order-early: with the other native content, as up to 08.67).
 enum {
     CACHE_FLUSHED = 0x00deb0e8, CACHE_FACES = 0x006930c8, CACHE_XYZ_USED = 0x00deb0f0, CACHE_XYZ_REF = 0x005430c4,
-    CACHE_XYZ_POOL = 0x009630d0, CACHE_XYZ_LIMIT = 0x14000, GOG_CACHE_VERTICES = 0x00b6b0e8, PLAYER_ORDER_GROUPS = 16,
+    CACHE_XYZ_POOL = 0x009630d0, CACHE_XYZ_LIMIT = 0x14000, GOG_CACHE_VERTICES = 0x00b6b0e8, PLAYER_ORDER_GROUPS = 32, GLOW_GROUPS = 16,
     SCENE_INSTANCE = 0x0050c6b0, SCENE_MODEL_NODES = 0x74, SCENE_NODES = 0x78, SCENE_NODE_BYTES = 0x124,
     SCENE_NODE_LIMIT = 6000,
 };
@@ -619,11 +697,14 @@ enum { PLAYER_ORDER_CACHE = 1, PLAYER_ORDER_FLUSHED = 2, PLAYER_ORDER_END = 3, P
 typedef struct {
     unsigned first, count;
     uint32_t node, position, generation;
+    bool glow;  // 12.11: single parts of place_single, no pod
 } PlayerOrderGroup;
 static bool player_cache_order;
 static PlayerOrderGroup player_order[PLAYER_ORDER_GROUPS];
 static void pod_light_reset(void);  // 18. Dezember (Punkt 61), see pod_light_queue
 static bool pod_light_async = true;  // marker pod-light-sync clears it
+static bool pod_light_camera;  // marker pod-light-camera: the own pod's light as until 12.18, see pod_light_from_table
+static bool opponent_light_own;  // marker opponent-light-own: the opponents in the own pod's light as until 12.20, see read_usual_light
 // 11.21 (Punkt 61): marker pod-stage-old clears pod_stage_memo (PodMemo), pod-walk-timing times the pod walks and the opponents' light
 // on CPU2 (≈ 45 clock calls per picture). 11.22: marker opponent-light-helper sets opponent_light_async (relight_opponents; 11.21 had it
 // on: no gain, the vertex light is ≈ 40 µs of its ≈ 0.33 ms per picture).
@@ -637,6 +718,7 @@ static struct {
     unsigned skips, checks, mismatches;
 } pod_light_mode_stats;
 static unsigned player_order_count, player_order_next, player_order_placed, player_order_original_draws;
+static unsigned player_pod_groups_out, glow_groups;  // groups of the own pod that are out, groups of single parts, in this picture
 static unsigned player_order_frames, player_order_reasons[5];
 // The game inserts the own cockpit last, after the energy beam (parts 6/7), on all 23 pods. The beam writes no depth: from the front
 // the cockpit painted over it. The rest of the pod's opaque groups therefore goes out ahead of the first translucent batch after the
@@ -665,6 +747,7 @@ typedef struct {
 
 static PodLeafBatch pod_leaf_batches[POD_LEAF_BATCHES];
 static bool pod_leaf_batch_enabled, pod_leaf_collect, capture_pod_geometry;
+static bool capture_joint_geometry;  // 11.63: the decode keeps the vertices of a mesh with joint points (menu_joint_update)
 static unsigned pod_leaf_geometry_bytes, pod_leaf_resident_bytes;
 static unsigned pod_leaf_candidates, pod_leaf_supported, pod_leaf_combined;
 static unsigned pod_leaf_groups, pod_leaf_removed, pod_leaf_triangles, pod_leaf_cached_meshes;
@@ -1049,7 +1132,8 @@ static TrackNodePlan plan_track_node(unsigned id, unsigned depth)
         }
         for (unsigned i = span->first; i < span->first + span->count; ++i) {
             const NativeMesh *mesh = &catalog->meshes[i];
-            if (!mesh->raw || !mesh->state.depth_test || !mesh->state.depth_write || mesh->state.blend
+            if (!mesh->raw || !mesh->state.depth_test || !mesh->state.depth_write
+                || (mesh->state.blend && !cutout_state(&mesh->state))
                 || (catalog_cpu2_clip ? !world_scene_box_valid(&mesh->resident->raw_bounds)
                     : !world_scene_depth_inside(&scene_plan.camera, &mesh->resident->raw_bounds))) {
                 plan_old_mesh(i, WORLD_OLD_MESH_STATE);
@@ -1136,7 +1220,7 @@ static TrackNodePlan plan_track_node(unsigned id, unsigned depth)
 static void prepare_scene_plan(void)
 {
     WORKER_SCOPE(WORKER_IN_PLAN);
-    scene_plan.start = sceKernelGetSystemTimeWide();
+    scene_plan.start = diagnostic_clock();
     SceKernelThreadInfo info = {.size = sizeof(info)};
     scene_plan.processor = sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) >= 0
         ? (unsigned)info.currentCpuId : UINT32_MAX;
@@ -1185,7 +1269,7 @@ static void prepare_scene_plan(void)
         }
         plan_track_node(scene_plan.track_root_id, 0);
     }
-    scene_plan.end = sceKernelGetSystemTimeWide();
+    scene_plan.end = diagnostic_clock();
 }
 
 static int scene_plan_thread(SceSize size, void *argument)
@@ -1228,10 +1312,10 @@ static void start_scene_worker(void)
 static void join_scene_plan(void)
 {
     if (!plan_pending) return;
-    const uint64_t began = sceKernelGetSystemTimeWide();
+    const uint64_t began = diagnostic_clock();
     if (sceKernelPollSema(plan_complete, 1) < 0) sceKernelWaitSema(plan_complete, 1, NULL);
     (void)atomic_load_explicit(&plan_results_ready, memory_order_acquire);
-    scene_plan.wait += sceKernelGetSystemTimeWide() - began;
+    scene_plan.wait += diagnostic_clock() - began;
     plan_pending = false;
 }
 
@@ -1266,11 +1350,28 @@ void world_renderer_tick_at(bool enter, uint64_t now)
     }
 }
 
+static void mesh_cache_open(void)
+{
+    const bool small = sceIoRemove("ux0:/data/SW_RACER/mesh-cache-small.txt") >= 0;
+    cutout_old = sceIoRemove("ux0:/data/SW_RACER/world-cutout-old.txt") >= 0;
+    edge_old = sceIoRemove("ux0:/data/SW_RACER/world-edge-old.txt") >= 0;
+    fprintf(report, "world_cutout=%s world_edge=%s\n", cutout_old ? "old" : "native", edge_old ? "old" : "native");
+    cache_slots = small ? MESH_CACHE_SMALL : MAX_MESHES;
+    cache = calloc(cache_slots, sizeof(*cache));
+    light_corners = calloc(cache_slots, sizeof(*light_corners));
+    if (!cache || !light_corners) cache_slots = 0;
+    cache_probes = small || !cache_slots ? cache_slots : MESH_CACHE_PROBES;
+    cache_shift = small ? 22 : 21;
+    fprintf(report, "world_mesh_cache slots=%u probes=%u bytes=%u\n", cache_slots, cache_probes,
+        cache_slots * (unsigned)(sizeof(*cache) + sizeof(*light_corners)));
+}
+
 void world_renderer_install(uc_engine *uc, Win32Draw *renderer)
 {
     guest = uc;
     draw = renderer;
     report = renderer->log;
+    mesh_cache_open();
     const bool reference = gog_isolated_saves && sceIoRemove("ux0:/data/SW_RACER/world-renderer-reference.txt") >= 0;
     legacy_mesh_trace = sceIoRemove("ux0:/data/SW_RACER/legacy-mesh-trace.txt") >= 0;
     if (legacy_mesh_trace) fputs("legacy_mesh_trace=enabled\n", report);
@@ -1377,6 +1478,8 @@ void world_renderer_install(uc_engine *uc, Win32Draw *renderer)
     fprintf(report, "world_pod_mirror=%s\n", pod_mirror_off ? "stored" : "determinant");
     if (pod_matrix_trace) fputs("world_pod_matrix_trace=1\n", report);
     pod_branch_trace = gog_isolated_saves && sceIoRemove("ux0:/data/SW_RACER/pod-branch-trace.txt") >= 0;
+    plume_depth_old = sceIoRemove("ux0:/data/SW_RACER/plume-depth-old.txt") >= 0;
+    fprintf(report, "plume_depth_write=%s\n", plume_depth_old ? "on" : "off");
     if (pod_branch_trace) fputs("world_pod_branch_trace=1\n", report);
     // Native opaque content goes ahead of the first depth-tested original draw after the scene, so that
     // translucent original draws without depth writes (pod effects, shadows) stay on top of it.
@@ -1388,6 +1491,12 @@ void world_renderer_install(uc_engine *uc, Win32Draw *renderer)
     pod_facing_trace = sceIoRemove("ux0:/data/SW_RACER/pod-facing-trace.txt") >= 0;
     pod_reversed_off = sceIoRemove("ux0:/data/SW_RACER/pod-reversed-off.txt") >= 0;
     fprintf(report, "world_pod_reversed=%s\n", pod_reversed_off ? "off" : "pairs");
+    single_parts_off = sceIoRemove("ux0:/data/SW_RACER/single-parts-off.txt") >= 0;
+    single_glow_off = sceIoRemove("ux0:/data/SW_RACER/single-glow-off.txt") >= 0;
+    single_fixed_off = sceIoRemove("ux0:/data/SW_RACER/single-fixed-off.txt") >= 0;
+    single_dust_native = sceIoRemove("ux0:/data/SW_RACER/single-dust-native.txt") >= 0;
+    fprintf(report, "world_single_parts=%s glow=%s fixed=%s ground_dust=%s\n", single_parts_off ? "off" : "on", single_glow_off ? "off" : "on",
+        single_fixed_off ? "off" : "on", single_dust_native ? "native" : "game");
     pod_beam_original = sceIoRemove("ux0:/data/SW_RACER/pod-beam-original.txt") >= 0;
     outside_sky_late = sceIoRemove("ux0:/data/SW_RACER/outside-sky-late.txt") >= 0;
     fprintf(report, "world_pod_beam=%s world_outside_sky=%s\n", pod_beam_original ? "original" : "after_pod",
@@ -1412,9 +1521,12 @@ void world_renderer_install(uc_engine *uc, Win32Draw *renderer)
     const bool racer_off = sceIoRemove("ux0:/data/SW_RACER/menu-models-racer-off.txt") >= 0;
     menu_trace_on = sceIoRemove("ux0:/data/SW_RACER/menu-models-trace.txt") >= 0;
     if (menu_trace_on) fputs("world_menu_models_trace=on\n", report);
-    fprintf(report, "world_menu_models=%s\n", menu_models_on ? "on" : "off");
+    menu_joints_on = sceIoRemove("ux0:/data/SW_RACER/menu-joints-off.txt") < 0;
+    fprintf(report, "world_menu_models=%s\nworld_menu_joints=%s\n", menu_models_on ? "on" : "off", menu_joints_on ? "on" : "off");
     menu_models_racer = menu_models_on && !racer_off;
     fprintf(report, "world_menu_models_racer=%s\n", menu_models_racer ? "on" : "off");
+    menu_order_on = sceIoRemove("ux0:/data/SW_RACER/menu-order-off.txt") < 0;
+    fprintf(report, "world_menu_order=%s\n", menu_order_on ? "original" : "native_first");
     menu_room_original = sceIoRemove("ux0:/data/SW_RACER/menu-room-original.txt") >= 0;
     menu_light_set_original = sceIoRemove("ux0:/data/SW_RACER/menu-light-set-original.txt") >= 0;
     const bool splash_off = sceIoRemove("ux0:/data/SW_RACER/menu-models-splash-off.txt") >= 0;
@@ -1427,6 +1539,8 @@ void world_renderer_install(uc_engine *uc, Win32Draw *renderer)
     fprintf(report, "world_menu_light=%s\n", menu_light_helper ? "helper" : "sync");
     menu_signature_fnv = sceIoRemove("ux0:/data/SW_RACER/menu-signature-fnv.txt") >= 0;
     fprintf(report, "world_menu_signature=%s menu_walk_timing=%u\n", menu_signature_fnv ? "fnv" : "lanes", menu_walk_timing);
+    menu_check_rare = sceIoRemove("ux0:/data/SW_RACER/menu-check-every-picture.txt") < 0;
+    fprintf(report, "world_menu_check=%s\n", menu_check_rare ? "in_turn" : "every_picture");
     preview_early_flush = sceIoRemove("ux0:/data/SW_RACER/preview-early-flush.txt") >= 0;
     fprintf(report, "world_preview_early_flush=%s\n", preview_early_flush ? "on" : "off");
     if (preview_trace) fputs("world_preview_trace=1\n", report);
@@ -1453,6 +1567,10 @@ void world_renderer_install(uc_engine *uc, Win32Draw *renderer)
     fprintf(report, "world_pod_colors=%s\n", pod_colors_white ? "white" : "light");
     pod_light_once = gog_isolated_saves && sceIoRemove("ux0:/data/SW_RACER/pod-light-once.txt") >= 0;
     fprintf(report, "world_pod_light=%s\n", pod_light_once ? "once" : "frame");
+    pod_light_camera = sceIoRemove("ux0:/data/SW_RACER/pod-light-camera.txt") >= 0;
+    fprintf(report, "pod_light_source=%s\n", pod_light_camera ? "camera" : "table");
+    opponent_light_own = sceIoRemove("ux0:/data/SW_RACER/opponent-light-own.txt") >= 0;
+    fprintf(report, "opponent_light_source=%s\n", opponent_light_own ? "own_pod" : "usual");
     pod_light_async = sceIoRemove("ux0:/data/SW_RACER/pod-light-sync.txt") < 0;
     fprintf(report, "world_pod_light_async=%s\n", pod_light_async ? "helper" : "sync");
     pod_stage_memo = sceIoRemove("ux0:/data/SW_RACER/pod-stage-old.txt") < 0;
@@ -1721,6 +1839,7 @@ static void release_meshes(void)
 {
     join_scene_plan();
     join_pod_plan();
+    reset_single_parts();
     pod_catalog.eligible = pod_catalog.count = pod_catalog.mesh_count = pod_catalog.root = 0;
     pod_plan.published = 0;
     scene_catalog = NULL;
@@ -1744,13 +1863,19 @@ static void release_meshes(void)
     }
     memset(pod_leaf_batches, 0, sizeof(pod_leaf_batches));
     pod_leaf_geometry_bytes = pod_leaf_resident_bytes = 0;
-    for (unsigned i = 0; i < MAX_MESHES; ++i) {
+    unsigned used = 0;
+    for (unsigned i = 0; i < cache_slots; ++i) {
+        used += cache[i].source != 0;
         if (cache[i].buffer.count) vita_graphics_release_mesh(&cache[i].buffer);
         free(cache[i].pod_geometry);
+        light_corners[i].source = 0;
     }
-    memset(cache, 0, sizeof(cache));
+    if (used) fprintf(report, "world_mesh_cache_release load=%u used=%u slots=%u refused=%u farthest=%u\n", loaded_race, used, cache_slots,
+        cache_refused, cache_farthest);
+    if (cache_slots) memset(cache, 0, cache_slots * sizeof(*cache));
+    cache_refused = cache_farthest = 0;
+    cutout_meshes = cutout_faces = 0;
     ++cache_epoch;
-    for (unsigned i = 0; i < MAX_MESHES; ++i) light_corners[i].source = 0;
     resident_bytes = 0;
     if (old_reasons) memset(old_mesh_reasons, 0, sizeof(old_mesh_reasons));
 }
@@ -1831,18 +1956,21 @@ void world_renderer_close(void)
 static void remember_pod_geometry(ResidentMesh *resident, const VitaGraphicsVertex *vertices, unsigned points,
     const uint16_t *indices, unsigned elements)
 {
-    if (!capture_pod_geometry || resident->translucent) return;
+    if ((!capture_pod_geometry && !capture_joint_geometry) || resident->translucent) return;
     const unsigned vertex_bytes = points * sizeof(*vertices);
     const unsigned index_bytes = elements * sizeof(*indices);
     const unsigned bytes = vertex_bytes + index_bytes;
-    if (bytes > POD_LEAF_GEOMETRY_BUDGET - pod_leaf_geometry_bytes) return;
+    if (!capture_joint_geometry && bytes > POD_LEAF_GEOMETRY_BUDGET - pod_leaf_geometry_bytes) return;
     uint8_t *copy = malloc(bytes);
     if (!copy) return;
     memcpy(copy, vertices, vertex_bytes);
     memcpy(copy + vertex_bytes, indices, index_bytes);
     resident->pod_geometry = copy;
-    pod_leaf_geometry_bytes += bytes;
+    if (!capture_joint_geometry) pod_leaf_geometry_bytes += bytes;
 }
+
+enum { FACE_NO_DEPTH_WRITE = 0x20 };
+static bool decoding_single;  // see place_single
 
 static const char *decode(ResidentMesh *resident, uint32_t source, const Mesh *mesh, bool live)
 {
@@ -1868,8 +1996,8 @@ static const char *decode(ResidentMesh *resident, uint32_t source, const Mesh *m
         return "ambient";
     const Face *first = faces;
     const bool translucent = mesh->tint[3] != 1.0f || (first->flags & 2u);
-    if (translucent && (!live || !sorted_alpha)) return "face_alpha";
-    const uint32_t allowed_flags = translucent ? 0x91f : 0x91d;
+    if (translucent && !decoding_single && (!live || !sorted_alpha)) return "face_alpha";
+    const uint32_t allowed_flags = (translucent ? 0x91f : 0x91d) | (decoding_single ? FACE_NO_DEPTH_WRITE : 0);
     uint32_t texture_object = 0;
     if (first->material) {
         const uint32_t textures = word(first->material + MATERIAL_TEXTURES);
@@ -1895,6 +2023,10 @@ static const char *decode(ResidentMesh *resident, uint32_t source, const Mesh *m
         const uint32_t *positions = mapped_span(face->xyz, face->count * sizeof(*positions), spare_positions);
         const uint32_t *texels = mapped_span(face->uv, face->count * sizeof(*texels), spare_texels);
         if (!positions || !texels) return "index_streams";
+        // As snapshot_colors: one alpha for the whole face without lighting.
+        const bool fixed_alpha = translucent && !live;
+        float face_alpha = 0.0f;
+        if (fixed_alpha && !lighting && positions[0] < mesh->point_count) face_alpha = color[positions[0]][3];
         for (unsigned j = 0; j < face->count; ++j) {
             const unsigned a = positions[j], b = texels[j];
             if (a >= mesh->point_count || b >= mesh->texel_count) return "index_range";
@@ -1912,6 +2044,12 @@ static const char *decode(ResidentMesh *resident, uint32_t source, const Mesh *m
                 .reciprocal_w = -1, .u = live ? t[0] : t[0] + face->offset[0],
                 .v = live ? t[1] : t[1] + face->offset[1],
                 .diffuse = live ? UINT32_MAX : pack_opaque_face_color(c, bias, lighting)};
+            if (fixed_alpha) {
+                double alpha = lighting ? c[3] : face_alpha;
+                if (mesh->tint[3] != 1.0f) alpha = alpha * mesh->tint[3] * 0.5;
+                if (!(alpha >= 0.0 && alpha <= 64.0)) return "vertex_value";
+                vertices[vertex_count + j].diffuse = pack_translucent_face_color(c, bias, lighting, alpha);
+            }
         }
         unsigned current = 0, left = 1, right = face->count - 1;
         for (unsigned j = 0; j < face->count - 2; ++j) {
@@ -1927,9 +2065,19 @@ static const char *decode(ResidentMesh *resident, uint32_t source, const Mesh *m
         .texture_blend = 4, .address_u = first->flags & 4 ? 3 : 1, .address_v = first->flags & 8 ? 3 : 1,
         .min_filter = first->flags & 16 ? 1 : 2, .mag_filter = first->flags & 16 ? 1 : 2};
     if (!win32_draw_world_texture(draw, texture_object, &state.texture)) return "texture_upload";
-    if (!translucent && !win32_draw_retained_opaque(draw, texture_object)) return "texture_alpha";
+    if (!translucent && !win32_draw_retained_opaque(draw, texture_object)) {
+        // Single parts are drawn in the game's order (12.08 the sky, 12.13 all of them), so any alpha can blend as it does there.
+        if (!decoding_single) return "texture_alpha";
+        state.blend = true;
+        state.src_blend = 5;
+        state.dst_blend = 6;
+        state.alpha_func = 6;  // not equal 0
+    }
+    if (first->flags & FACE_NO_DEPTH_WRITE) state.depth_write = false;
     if (translucent) {
-        state.depth_write = false;
+        // Without the flag the game writes the depth of a translucent face too.
+        state.depth_write = decoding_single && !(first->flags & FACE_NO_DEPTH_WRITE);
+        if (decoding_single) state.alpha_func = 6;  // not equal 0, as all its blended draws
         state.blend = true;
         state.src_blend = 5;
         state.dst_blend = 6;
@@ -1976,8 +2124,10 @@ static bool raw_material_state(uint32_t material, VitaGraphicsState *state, uint
     // Supported pod materials use the same opaque blend and depth mode with
     // the N64 framebuffer-read bit. Leave lighting, reflection and alpha
     // variants on the original path.
-    if (mode != UINT32_C(0xc8112038)
-        && (!pod_catalog_building || mode != UINT32_C(0xc8112078))) return raw_reject(WORLD_OLD_RENDER_MODE);
+    const bool track = general_course_track && catalog_building && !pod_catalog_building;
+    const bool cutout = (mode == UINT32_C(0xc8104979) || mode == UINT32_C(0xc8104978)) && track && !cutout_old;
+    const bool edge = mode == UINT32_C(0xc8112078) && (pod_catalog_building || (track && !edge_old));
+    if (mode != UINT32_C(0xc8112038) && !cutout && !edge) return raw_reject(WORLD_OLD_RENDER_MODE);
 
     const uint32_t spec = word(desc + 0x1c);
     const uint32_t wrap = spec ? word(spec) : 0;
@@ -1999,7 +2149,30 @@ static bool raw_material_state(uint32_t material, VitaGraphicsState *state, uint
         early_catalog_missing |= early_catalog_build;
         return raw_reject(WORLD_OLD_TEXTURE_ALPHA);
     }
-    return win32_draw_retained_opaque(draw, *object) || raw_reject(WORLD_OLD_TEXTURE_ALPHA);
+    if (win32_draw_retained_opaque(draw, *object)) return true;
+    if (!cutout || !win32_draw_retained_cutout(draw, *object)) return raw_reject(WORLD_OLD_TEXTURE_ALPHA);
+    state->blend = true;
+    state->src_blend = 5;
+    state->dst_blend = 6;
+    state->alpha_func = 6;  // not equal 0
+    return true;
+}
+
+// The original decides by the converted faces, and they do not always follow the material: a mesh behind a two-sided one in its group is
+// two-sided as well (0x44cc3f, the flags add up until its first conversion).
+static bool cutout_face_state(uint32_t converted, VitaGraphicsState *state)
+{
+    enum { TWO_SIDED = 1, CLAMP_U = 4, CLAMP_V = 8, POINT = 0x10, FOG = 0x100, TURNED = 0x800,
+        KNOWN = TWO_SIDED | CLAMP_U | CLAMP_V | POINT | FOG | TURNED };
+    Mesh header;
+    Face face;
+    if (!read_world(converted + 0x44, &header, sizeof(header)) || !header.face_count || !header.faces
+        || !read_world(header.faces, &face, sizeof(face)) || (face.flags & ~(unsigned)KNOWN) || header.tint[3] != 1.0f) return false;
+    state->cull = face.flags & TWO_SIDED ? 1 : face.flags & TURNED ? 3 : 2;
+    state->address_u = face.flags & CLAMP_U ? 3 : 1;
+    state->address_v = face.flags & CLAMP_V ? 3 : 1;
+    state->min_filter = state->mag_filter = face.flags & POINT ? 1 : 2;
+    return true;
 }
 
 static bool raw_indices(const uint8_t command[8], unsigned corners, const uint16_t slots[32],
@@ -2054,7 +2227,7 @@ static void record_raw_geometry(ResidentMesh *mesh, const VitaGraphicsVertex *ve
             if (!i || position[axis] > mesh->raw_bounds.upper[axis]) mesh->raw_bounds.upper[axis] = position[axis];
         }
     }
-    if (!catalog_occlusion) return;
+    if (!catalog_occlusion || cutout_state(&mesh->state)) return;  // nothing hides behind a fence
     for (unsigned i = 0; i < elements; i += 3) {
         WorldSceneTriangle wall;
         for (unsigned corner = 0; corner < 3; ++corner) {
@@ -2113,6 +2286,8 @@ static bool decode_raw_into(ResidentMesh *mesh, uint32_t address, uint32_t sourc
     uint8_t tag[3];
     if (!read_world(source, tag, sizeof(tag))) return raw_reject(WORLD_OLD_MESH_MISSING);
     const bool converted = !memcmp(tag, "aes", sizeof(tag));
+    const bool cutout = cutout_state(&state);
+    if (cutout && (!converted || !cutout_face_state(source, &state))) return raw_reject(WORLD_OLD_FACE_ALPHA);
     const uint32_t list = converted ? word(source + 10) : source;
     if (!list || list > UINT32_MAX - buffers->element_limit * 8) return raw_reject(WORLD_OLD_DISPLAY_LIST);
 
@@ -2165,6 +2340,10 @@ static bool decode_raw_into(ResidentMesh *mesh, uint32_t address, uint32_t sourc
                 if (force_two_sided || course_default) state.cull = 1;
                 else if (flip_winding && state.cull > 1) state.cull = state.cull == 2 ? 3 : 2;
                 if (!element_count) return raw_reject(WORLD_OLD_DISPLAY_LIST);
+                if (cutout) {
+                    ++cutout_meshes;
+                    cutout_faces += element_count / 3;
+                }
                 const bool retained = catalog_building
                     ? vita_graphics_retain_static_mesh(&mesh->buffer, vertices, vertex_count, indices, element_count)
                     : vita_graphics_retain_mesh(&mesh->buffer, vertices, vertex_count, indices, element_count);
@@ -2225,7 +2404,7 @@ static bool decode_raw(ResidentMesh *mesh, uint32_t address, uint32_t source, ui
 static unsigned mesh_cache_slot(uint32_t address)
 {
     const uint32_t key = address ^ (address >> 16);
-    return (key * UINT32_C(2654435761)) >> 22;
+    return (key * UINT32_C(2654435761)) >> cache_shift;
 }
 
 static const char *retain_refusal;  // why the last retain() failed (decode's reason)
@@ -2403,11 +2582,11 @@ static ResidentMesh *retain(uint32_t address, uint32_t source, uint32_t material
     ResidentMesh *mesh = NULL, *reusable = NULL;
     retain_decoded = retain_rejected = false;
     // 10.54: once the cache was full in this menu scene, a miss looks at the first slots only (10.50: 1024 probes for each of up
-    // to 290 meshes per picture after a race). The race keeps the full search.
-    const unsigned probes = menu_walk && menu_cache_full ? MENU_FULL_PROBES : MAX_MESHES;
+    // to 290 meshes per picture after a race). The race searches as far as an entry can lie (11.95).
+    const unsigned probes = menu_walk && menu_cache_full && cache_probes > MENU_FULL_PROBES ? MENU_FULL_PROBES : cache_probes;
     unsigned i;
     for (i = 0; i < probes; ++i) {
-        ResidentMesh *slot = &cache[(first + i) % MAX_MESHES];
+        ResidentMesh *slot = &cache[(first + i) & (cache_slots - 1)];
         if (slot->source == address && slot->generation == generation) {
             note_pod_probes(i + 1);
             // 10.56: every use in a menu scene counts, also that of a twin (relight_pod_mesh, outside the walk). 10.54 counted the
@@ -2447,6 +2626,7 @@ static ResidentMesh *retain(uint32_t address, uint32_t source, uint32_t material
     }
     if (!mesh) {
         ++frame.capacity;
+        ++cache_refused;
         retain_reason = WORLD_OLD_CAPACITY;
         retain_refusal = "capacity";
         if (menu_walk) menu_cache_full = true;
@@ -2457,6 +2637,8 @@ static ResidentMesh *retain(uint32_t address, uint32_t source, uint32_t material
     mesh->menu_entry = menu_walk || preview_scene;
     ResidentMesh *const result = retain_decode(mesh, address, source, material, live);
     note_decode(mesh);
+    const unsigned away = ((unsigned)(mesh - cache) - first) & (cache_slots - 1);
+    if (mesh->source && away > cache_farthest) cache_farthest = away;
     if (reusable && !mesh->source) keep_menu_slot(mesh);
     retain_rejected = !result && mesh->source == address && mesh->rejected;
     return result;
@@ -2719,10 +2901,10 @@ static void build_static_track_catalog(void)
     }
     fprintf(report, "world_static_catalog load=%u source_groups=%u prepared_groups=%u dynamic=%u incomplete=%u"
         " source_meshes=%u retained_meshes=%u capacity_groups=%u capacity_meshes=%u"
-        " catalog_ram=%" PRIu32 " resident_bytes=%" PRIu64 " raw_large=%u raw_large_failed=%u\n", loaded_race,
+        " catalog_ram=%" PRIu32 " resident_bytes=%" PRIu64 " raw_large=%u raw_large_failed=%u cutout_meshes=%u cutout_faces=%u\n", loaded_race,
         scene_catalog->source_groups, scene_catalog->group_count, dynamic, incomplete, scene_catalog->source_meshes,
         native_mesh_count, capacity_groups, capacity_meshes, (uint32_t)sizeof(*scene_catalog), (uint64_t)resident_bytes,
-        raw_large_meshes, raw_large_failed);
+        raw_large_meshes, raw_large_failed, cutout_meshes, cutout_faces);
 }
 
 static void submit_scene_plan(void);
@@ -2934,7 +3116,7 @@ static void start_catalog_scene(uint32_t root, uint32_t track, uint32_t exact, u
     scene_plan.wait = 0;
     scene_plan.cpu2_track = catalog_cpu2 && track_root_id && track_tree_root == track && track_triggers_valid;
     if (scene_plan.cpu2_track) {
-        const uint64_t began = sceKernelGetSystemTimeWide();
+        const uint64_t began = diagnostic_clock();
         const bool lod_enabled = word(SCENE_LOD_ENABLED) != 0;
         scene_plan.track_root_id = track_root_id;
         scene_plan.copied_nodes = track_tree_nodes;
@@ -2955,7 +3137,7 @@ static void start_catalog_scene(uint32_t root, uint32_t track, uint32_t exact, u
                 input->choice = choice >= 0 ? choice : -2;
             }
         }
-        scene_plan.snapshot_us = sceKernelGetSystemTimeWide() - began;
+        scene_plan.snapshot_us = diagnostic_clock() - began;
         if (popin_watch) watch_popins();
     }
     scene_adopted = scene_scheduled_meshes = scene_missing = scene_groups = 0;
@@ -2985,7 +3167,7 @@ static void start_catalog_scene(uint32_t root, uint32_t track, uint32_t exact, u
 
 static void submit_scene_plan(void)
 {
-    scene_plan.submitted = sceKernelGetSystemTimeWide();
+    scene_plan.submitted = diagnostic_clock();
     plan_requested = true;
     scene_plan.inline_plan = race_view_serial_active() || race_tick_scene_worker_context();
     atomic_store_explicit(&plan_results_ready, false, memory_order_relaxed);
@@ -3055,7 +3237,8 @@ static bool bind_catalog_texture(const NativeMesh *source, NativeMesh *target)
     if (general_course_track && win32_draw_retained_texture(draw, target->object, target->state.texture))
         return true;
     return win32_draw_world_texture(draw, target->object, &target->state.texture)
-        && (!general_course_track || win32_draw_retained_opaque(draw, target->object));
+        && (!general_course_track || win32_draw_retained_opaque(draw, target->object)
+            || (cutout_state(&target->state) && win32_draw_retained_cutout(draw, target->object)));
 }
 
 static bool copy_catalog_mesh(const NativeMesh *source, NativeMesh *target)
@@ -3342,6 +3525,7 @@ void world_renderer_begin(uint32_t viewport, unsigned load, float limit)
         partial_native_count = 0;
         preview_partial = false;
     }
+    menu_order_live = false;
     if (!world_renderer_requested() || !load || !viewport) return;
     if (native_mesh_count || coarse_pod_count) {
         fputs("world_native_error=previous_scene_pending\n", report);
@@ -3381,6 +3565,7 @@ void world_renderer_begin(uint32_t viewport, unsigned load, float limit)
     player_order_reasons[0] += player_order_count - player_order_next;
     pod_light_reset();
     player_order_count = player_order_next = player_order_placed = player_order_original_draws = 0;
+    player_pod_groups_out = glow_groups = 0;
     native_order_node = UINT32_MAX;
     native_order_placed = false;
     coarse_overlay_before = coarse_overlay_after = coarse_order_trigger = 0;
@@ -3396,6 +3581,9 @@ void world_renderer_begin(uint32_t viewport, unsigned load, float limit)
     player_effect_entries = player_effect_mask = skipped_exhaust_branches = player_shadow_skips = 0;
     coarse_player_root = 0;
     opaque_submitted = false;
+    pod_root_stack = computed_stack = 0;
+    pod_root_left = false;
+    begin_single_parts();
     render_pod_scope = render_thread_pod_hierarchy_enabled() && !ordered_pod_blocks
         && !pod_leaf_batch_enabled && !coarse_actor_cull && !early_pod_cull
         && pod_effects_replay != WORLD_POD_EFFECTS_PLAYER_DEPTH;
@@ -3410,7 +3598,7 @@ void world_renderer_begin(uint32_t viewport, unsigned load, float limit)
     const uint32_t canvas = current ? word(current + 4) : 0;
     const uint32_t clip = current ? word(current + 0x48) : 0;
     const uint32_t project = current ? word(current + 0x50) : 0;
-    const uint64_t started = sceKernelGetSystemTimeWide();
+    const uint64_t started = diagnostic_clock();
     const bool matrix_ready = current && read_world(current + 8, camera.matrix, sizeof(camera.matrix));
     const bool center_ready = canvas && read_world(canvas + 8, camera.center, sizeof(camera.center));
     const bool clip_ready = read_world(clip, &frustum, sizeof(frustum));
@@ -3428,7 +3616,7 @@ void world_renderer_begin(uint32_t viewport, unsigned load, float limit)
             " pod_root=%08" PRIx32 " exact=%08" PRIx32 " any=%08" PRIx32 "\n",
             root, track, (uint32_t)POD_ROOT, word(viewport + 0x158), word(viewport + 0x15c));
     }
-    const uint64_t copied = sceKernelGetSystemTimeWide();
+    const uint64_t copied = diagnostic_clock();
     if (loaded_race != load) {
         if (loaded_race) release_meshes();
         loaded_race = load;
@@ -3476,7 +3664,7 @@ void world_renderer_begin(uint32_t viewport, unsigned load, float limit)
             coarse_view_any = any;
         }
     }
-    frame.traversal_us = sceKernelGetSystemTimeWide() - copied;
+    frame.traversal_us = diagnostic_clock() - copied;
 }
 
 static bool check_scene_occlusion(void)
@@ -3807,9 +3995,42 @@ static void register_track_draws(const WorldGroup *span)
     }
 }
 
+// The two pointers into the matrix ring behind a mesh group (node + 0x34). A plan may still be dropped, so it only makes sure they can be
+// written. 11.86: in a race picture of CPU2 without opening their page (frame_image.h); then words is NULL.
+typedef struct {
+    uint32_t *words, address;
+} GroupPointers;
+
+static bool plan_group_pointers(uint32_t group, bool queue, GroupPointers *out)
+{
+    const uint32_t address = group + 0x34;
+    *out = (GroupPointers){NULL, address};
+    if (frame_image_early && frame_image_page(address) >= 0 && frame_image_page(address + 4) >= 0)
+        return mapped(address, 2 * sizeof(uint32_t)) != NULL;
+    // Test ownership before mapped_write, which records a bridge on a rejected private write (track_queue_write).
+    if (queue && race_tick_scene_tail_producer() && !race_tick_scene_scratch_at(address, 2 * sizeof(uint32_t))) return false;
+    return (out->words = race_tick_mapped_write(address, 2 * sizeof(uint32_t))) != NULL;
+}
+
+static void store_group_pointers(const GroupPointers *group, uint32_t model, uint32_t clip)
+{
+    if (group->words) {
+        group->words[0] = model;
+        group->words[1] = clip;
+        return;
+    }
+    const uint32_t value[2] = {model, clip};
+    const unsigned left = frame_image_store_early(group->address, model, clip);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!(left & 1u << i)) continue;
+        uint32_t *const word = race_tick_mapped_write(group->address + 4 * i, sizeof(*word));  // covered by the image: never NULL
+        if (word) *word = value[i];
+    }
+}
+
 typedef struct {
     WorldCullFrustum cull;
-    uint32_t *group_state[MAX_SUBTREE_GROUPS];
+    GroupPointers group_state[MAX_SUBTREE_GROUPS];
     uint16_t group_index[MAX_SUBTREE_GROUPS], mesh[MAX_NATIVE_MESHES];
     unsigned visited, groups, hidden, meshes, filtered;
     bool lod_enabled, depth_ready;
@@ -3818,9 +4039,10 @@ typedef struct {
 static bool stage_track_group(const TrackTreeNode *entry, TrackSubtree *trial)
 {
     if (trial->groups == MAX_SUBTREE_GROUPS) return false;
-    uint32_t *output = race_tick_mapped_write(entry->address + 0x34, 2 * sizeof(*output));
+    GroupPointers output;
+    const bool writable = plan_group_pointers(entry->address, false, &output);
     const WorldSceneBox *bounds = mapped(entry->address + sizeof(Node), sizeof(*bounds));
-    if (!output || !bounds || !world_scene_box_valid(bounds)) return false;
+    if (!writable || !bounds || !world_scene_box_valid(bounds)) return false;
     const float (*box)[3] = (const float (*)[3])bounds;
     const unsigned index = catalog_cpu2 ? cpu2_group_index(entry->address) : find_catalog_group(entry->address);
     if (index == scene_catalog->group_count) return false;
@@ -3958,7 +4180,7 @@ enum {
 };
 
 typedef struct {
-    uint32_t *output;
+    GroupPointers output;
     unsigned index;
     bool original_cull;
 } TrackRootGroup;
@@ -4072,8 +4294,8 @@ static bool stage_root_group(const TrackTreeNode *entry, bool culled, TrackRootT
     const unsigned index = cpu2_group_index(entry->address);
     if (trial->group_count == MAX_GROUPS) return false;
     const CatalogGroup *group = index < scene_catalog->group_count ? &scene_catalog->groups[index] : NULL;
-    uint32_t *output = track_queue_write(entry->address + 0x34, 2 * sizeof(*output));
-    if (!output) return false;
+    GroupPointers output;
+    if (!plan_group_pointers(entry->address, true, &output)) return false;
     if (culled) {
         const WorldSceneBox *bounds = mapped(entry->address + sizeof(Node), sizeof(*bounds));
         const WorldSceneBox *expected = entry->bounds_valid ? &entry->bounds : group ? &group->bounds : NULL;
@@ -4160,10 +4382,7 @@ static bool publish_root_cull(const TrackRootTrial *trial)
     publish_root_clip(&clip);
     // The original group updates these fields before its culling return.
     // A branch made up entirely of those returns never reaches the queue or material update.
-    for (unsigned i = 0; i < trial->group_count; ++i) {
-        trial->groups[i].output[0] = context[3];
-        trial->groups[i].output[1] = context[0];
-    }
+    for (unsigned i = 0; i < trial->group_count; ++i) store_group_pointers(&trial->groups[i].output, context[3], context[0]);
     *node_count = (*node_count + trial->nodes) % 12;
     ++root_totals.invisible;
     ++track_records.root_blocks;
@@ -4220,8 +4439,7 @@ static bool publish_root_records(const TrackRootTrial *trial)
         track_records.meshes[i].address = first + track_records.meshes[i].slot * TRACK_RECORD_BYTES;
     for (unsigned i = 0; i < trial->group_count; ++i) {
         const TrackRootGroup *group = &trial->groups[i];
-        group->output[0] = group_context[3];
-        group->output[1] = group_context[0];
+        store_group_pointers(&group->output, group_context[3], group_context[0]);
         if (group->index != MAX_GROUPS) {
             note_catalog_group(scene_catalog->groups[group->index].span.address, group->index);
             ++cpu2_groups;
@@ -4319,7 +4537,7 @@ unsigned world_renderer_stage_subtrees(uint32_t address, unsigned children, unsi
         || live->count != children || live->children != branch->header.children) return first;
     const uint32_t *live_children = mapped(live->children, live->count * sizeof(*live_children));
     if (!live_children) return first;
-    const uint64_t started = sceKernelGetSystemTimeWide();
+    const uint64_t started = diagnostic_clock();
     ++subtree_attempted;
     const uint32_t *viewport = mapped(scene_viewport + 0x158, 2 * sizeof(*viewport));
     uint32_t *node_count = race_tick_mapped_write(SCENE_NODE_COUNT, sizeof(*node_count));
@@ -4330,7 +4548,7 @@ unsigned world_renderer_stage_subtrees(uint32_t address, unsigned children, unsi
         || word(SCENE_VIEWPORT) != scene_viewport || !word(SCENE_BOUNDS_ENABLED) || word(SCENE_TRANSFORM_DEPTH)
         || (trial.lod_enabled && word(SCENE_MODEL_MATRIX_DIRTY))
         || !node_count || *node_count > 11 || !group_context || !world_cull_snapshot(guest, &trial.cull)) {
-        subtree_us += sceKernelGetSystemTimeWide() - started;
+        subtree_us += diagnostic_clock() - started;
         return first;
     }
     if (general_course_track && memcmp(&trial.cull, &scene_plan.original_frustum, sizeof(trial.cull))) {
@@ -4356,27 +4574,24 @@ unsigned world_renderer_stage_subtrees(uint32_t address, unsigned children, unsi
         }
     }
     if (trial.groups < (catalog_cpu2 ? 1u : 2u)) {
-        subtree_us += sceKernelGetSystemTimeWide() - started;
+        subtree_us += diagnostic_clock() - started;
         return first;
     }
     for (unsigned i = 0; i < trial.meshes; ++i) {
         const NativeMesh *source = &scene_catalog->meshes[trial.mesh[i]];
         if (!bind_catalog_texture(source, &native_mesh[native_mesh_count + i])) {
-            subtree_us += sceKernelGetSystemTimeWide() - started;
+            subtree_us += diagnostic_clock() - started;
             return first;
         }
     }
     if (ordered_scene_list && !queue_ordered_scene(&native_mesh[native_mesh_count], trial.meshes, true)) {
-        subtree_us += sceKernelGetSystemTimeWide() - started;
+        subtree_us += diagnostic_clock() - started;
         return first;
     }
     // DRAW_NODE already accounted for the parent. Its every-twelfth-node
     // callback is a bare return. The group prologue still exports these words.
     *node_count = (*node_count + trial.visited) % 12;
-    for (unsigned i = 0; i < trial.groups; ++i) {
-        trial.group_state[i][0] = group_context[3];
-        trial.group_state[i][1] = group_context[0];
-    }
+    for (unsigned i = 0; i < trial.groups; ++i) store_group_pointers(&trial.group_state[i], group_context[3], group_context[0]);
     if (catalog_cpu2) {
         for (unsigned i = 0; i < trial.groups; ++i) {
             const unsigned index = trial.group_index[i];
@@ -4403,7 +4618,7 @@ unsigned world_renderer_stage_subtrees(uint32_t address, unsigned children, unsi
     subtree_groups += trial.groups;
     subtree_hidden += trial.hidden;
     subtree_meshes += trial.meshes;
-    subtree_us += sceKernelGetSystemTimeWide() - started;
+    subtree_us += diagnostic_clock() - started;
     if (subtree_detail_count++ < 24) {
         fprintf(report, "world_subtree_adopt load=%u tick=%u root=%08" PRIx32
             " first=%u next=%u children=%u nodes=%u groups=%u hidden=%u meshes=%u\n",
@@ -4527,6 +4742,76 @@ static bool view_pods_match(const WorldViewPods *pods)
     return true;
 }
 
+// 11.89 (Punkt 77): the exhaust plumes of the own pod (parts 0x43 and 0x44) never write depth. Their N64 render mode (0x001041d8) tests it
+// only, as that of the ground dust; the PC version writes it. The plume is too faint to be seen at low speed (opacity 4.8 times the speed,
+// at least 1 of 255), and the parts of the cockpit are drawn after it: where the camera looked through a plume a wedge of the pod was
+// missing. Without depth writes the pod goes first (flush_player_order, PLAYER_ORDER_AHEAD). Marker plume-depth-old: as until 11.88.
+enum { PLUME_LEFT = 4 };  // its place in player_effect_parts, the right one follows
+static struct {
+    uint32_t node[2], system[2];  // system texture of the first mesh below each part
+    unsigned load, tick;
+} plume;
+
+static uint32_t plume_system_texture(uint32_t node, unsigned depth)
+{
+    Node header;
+    if (!node || depth > 8 || !read_world(node, &header, sizeof(header)) || !header.children) return 0;  // all 23 pods: 4
+    for (unsigned i = 0; i < header.count && i < 8; ++i) {
+        const uint32_t child = word(header.children + 4 * i);
+        if (!child) continue;
+        uint32_t system = 0;
+        if (header.type == TRACK_GROUP) {
+            const uint32_t material = word(child), description = material ? word(material + 8) : 0;
+            const uint32_t texture = description ? word(description + 0x38) : 0;
+            system = texture ? word(texture + MATERIAL_TEXTURES) : 0;
+        } else {
+            system = plume_system_texture(child, depth + 1);
+        }
+        if (system) return system;
+    }
+    return 0;
+}
+
+static void note_plumes(void)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t node = player_effect_nodes[PLUME_LEFT + i];
+        if (plume.load == loaded_race && plume.node[i] == node && plume.system[0]) continue;
+        plume.node[i] = node;
+        plume.system[i] = plume_system_texture(node, 0);
+    }
+    if (plume.system[1] == plume.system[0]) plume.system[1] = 0;  // both sides of all pods share one: one read per draw is enough
+    plume.load = loaded_race;
+    plume.tick = catalog_tick;  // the menus count their own ticks
+}
+
+// Is this Direct3D texture the one of a plume, in the picture that is being drawn?
+bool world_renderer_plume_texture(uint32_t object)
+{
+    if (!object || plume.tick != catalog_tick || plume.load != loaded_race) return false;
+    for (unsigned i = 0; i < 2; ++i)
+        if (plume.system[i] && word(plume.system[i] + 0x80) == object) return true;
+    return false;
+}
+
+bool world_renderer_plume_depth(void) { return plume_depth_old; }
+
+// Highest opacity of a plume before the start and in the race: 1 is a pod that stands still.
+void world_renderer_note_plume(unsigned opacity, bool before_start)
+{
+    static unsigned draws, highest;
+    static bool before;
+    if (before_start != before) {
+        if (draws)
+            fprintf(report, "plume_draws load=%u when=%s draws=%u highest_opacity=%u\n", loaded_race,
+                before ? "before_start" : "race", draws, highest);
+        draws = highest = 0;
+        before = before_start;
+    }
+    ++draws;
+    if (opacity > highest) highest = opacity;
+}
+
 static void read_coarse_racers(void)
 {
     const WorldViewPods *early = race_tick_scene_world_pods(loaded_race);
@@ -4621,12 +4906,14 @@ static VitaGraphicsState pod_cull(VitaGraphicsState state, bool mirrored, PodPla
     }
     if (state.cull == 3 && !pod_reversed_off) {
         // 10.21: a pair is the same mesh at two places. The walk of the own pod meets one placement several times.
+        // 12.06 (Punkt 97): or once mirrored and once not. Both engines of Neva Kee have their origin in the middle of the pod.
         const uint32_t tick = catalog_tick + 1;
         if (!placement->first_tick) placement->first_tick = tick;
         if (placement->tick != tick) {
             placement->tick = tick;
+            placement->mirrored = mirrored;
             memcpy(placement->at, matrix + 9, sizeof(placement->at));
-        } else if (fabsf(placement->at[0] - matrix[9]) + fabsf(placement->at[1] - matrix[10])
+        } else if (placement->mirrored != mirrored || fabsf(placement->at[0] - matrix[9]) + fabsf(placement->at[1] - matrix[10])
                 + fabsf(placement->at[2] - matrix[11]) > 0.01f) {
             placement->pair = true;
         }
@@ -4706,7 +4993,11 @@ enum {
     LIGHT_CANDIDATES = 0x00deb4e8, LIGHT_CANDIDATE_COUNT = 0x00df7f08, CAMERA_LIGHT_COUNT = 0x6c, CAMERA_LIGHTS = 0x70,
     CAMERA_LIGHT_VECTORS = 0x270, CAMERA_LIGHT_FALLOFF = 0x870, CAMERA_LIGHT_AMBIENT = 0x5c, MESH_RADIUS = 0x80,
     POD_LIGHTS = 16,
+    // The light of a pod: a node with setting 4 names a slot, the slots are rows of 16 bytes (0x409510 rdCamera_SetLights).
+    NODE_LIGHT_SETTING = 0x10, SETTING_LIGHT = 4, LIGHT_NODE_SET = 0x50c704, LIGHT_NUMBER = 0x50c708, LIGHT_LAMPS = 0x4c3c10,
+    LIGHT_OFF = 0x50c530, LIGHT_DRAWN = 0xdf7f1c, LIGHT_SLOTS = 13, LIGHT_AMBIENTS = 0x4b4688,
 };
+static const uint32_t light_directions[2] = {0x4b4348, 0x4b44e8}, light_colors[2] = {0x4b4418, 0x4b45b8};
 
 typedef struct {
     uint32_t type;
@@ -4737,6 +5028,61 @@ static struct {
     PodLight lights[POD_LIGHTS];
     float ambient[3], bias_ambient[4], falloff;
 } pod_light_frame = {.tick = UINT32_MAX};
+
+// 12.19 (Punkt 97): the light of the own pod from the table of the game. The game puts it into the camera when it draws the first mesh of a
+// pod itself (0x48f23b), and takes the usual light back with the next other one. Read from the camera (until 12.18), it was only right as
+// long as such a mesh came before the group: with Anakin's cockpit always, with other pods no longer since the engine flames are native
+// (12.09), and for their last parts not before either. They shone in dark tunnels. All pods take the slot set last, as in the game.
+static unsigned pod_light_lit_tick = UINT32_MAX;  // picture in which the own pod was below a node with a light
+static struct {
+    unsigned pictures, drawn, differs;  // from the table; the camera had a pod's light; and another one than the table
+} pod_light_table;
+
+static void note_pod_light(uint32_t node)
+{
+    if ((word(LIGHT_NODE_SET) || (word(node + NODE_LIGHT_SETTING) & SETTING_LIGHT)) && !word(LIGHT_OFF)) pod_light_lit_tick = catalog_tick;
+}
+
+// Puts one slot of the table into pod_light_frame. False: nothing changed. *same: the frame had this light already.
+static bool pod_light_from_slot(uint32_t cam, const float *c, uint32_t slot, unsigned lamps, bool *same)
+{
+    float ambient[4], direction[2][3], color[2][3];
+    PodLight lamp[2];
+    if (slot >= LIGHT_SLOTS || pod_light_frame.count < lamps || !read_world(LIGHT_AMBIENTS + 16 * slot, ambient, sizeof(ambient))) return false;
+    for (unsigned i = 0; i < lamps; ++i) {
+        uint32_t index;
+        if (!read_pod_light(word(cam + CAMERA_LIGHTS + 4 * i), &index, &lamp[i]) || index != i
+            || !read_world(light_directions[i] + 16 * slot, direction[i], sizeof(direction[i]))
+            || !read_world(light_colors[i] + 16 * slot, color[i], sizeof(color[i]))) return false;
+    }
+    *same = !memcmp(pod_light_frame.ambient, ambient, sizeof(pod_light_frame.ambient)) && pod_light_frame.candidates == lamps;
+    memcpy(pod_light_frame.ambient, ambient, sizeof(pod_light_frame.ambient));
+    if (word(LIVE_LIGHT_FLAGS) & 2) memcpy(pod_light_frame.bias_ambient, ambient, sizeof(ambient));
+    pod_light_frame.candidates = lamps;
+    for (unsigned i = 0; i < lamps; ++i) {
+        const float *const world = direction[i];
+        float d[3];
+        for (unsigned k = 0; k < 3; ++k)
+            d[k] = world[0] * c[k] + world[1] * c[3 + k] + world[2] * c[6 + k] + (lamp[i].type == 1 ? c[9 + k] : 0.0f);
+        *same = *same && !memcmp(pod_light_frame.candidate[i], d, sizeof(d))
+            && !memcmp(pod_light_frame.lights[i].color, color[i], sizeof(color[i]));
+        memcpy(pod_light_frame.candidate[i], d, sizeof(d));
+        pod_light_frame.candidate_type[i] = lamp[i].type;
+        pod_light_frame.candidate_range[i] = lamp[i].range;
+        memcpy(pod_light_frame.lights[i].color, color[i], sizeof(color[i]));
+    }
+    return true;
+}
+
+static void pod_light_from_table(uint32_t cam, const float *c)
+{
+    bool same;
+    const bool drawn = word(LIGHT_DRAWN) & 0xff;
+    if (!pod_light_from_slot(cam, c, word(LIGHT_NUMBER), (int32_t)word(LIGHT_LAMPS) > 1 ? 2 : 1, &same)) return;
+    ++pod_light_table.pictures;
+    pod_light_table.drawn += drawn;
+    pod_light_table.differs += drawn && !same;
+}
 
 static bool read_pod_light_frame(void)
 {
@@ -4773,8 +5119,32 @@ static bool read_pod_light_frame(void)
     }
     pod_light_frame.candidates = candidates;
     pod_light_frame.count = count;
+    if (pod_light_lit_tick == catalog_tick && !pod_light_camera && !preview_scene && !menu_models_scene) pod_light_from_table(cam, c);
     pod_light_frame.valid = true;
     return true;
+}
+
+// 12.21 (Punkt 99): the light of the opponents, slot 0 with one lamp. Only the own pod gets a light node (0x465bd3 asks for its mark 0x20),
+// so the game draws all others in the usual light of the scene (0x48f255). Leaves pod_light_frame as it is.
+static typeof(pod_light_frame) usual_light = {.tick = UINT32_MAX};
+static unsigned usual_light_pictures, usual_light_failed;
+
+static bool read_usual_light(void)
+{
+    if (usual_light.tick == catalog_tick) return usual_light.valid;
+    const typeof(pod_light_frame) kept = pod_light_frame;
+    const typeof(pod_light_table) counted = pod_light_table;
+    bool same;
+    pod_light_frame.tick = UINT32_MAX;
+    const bool valid = read_pod_light_frame() && pod_light_from_slot(word(CAMERA_REF), camera.matrix, 0, 1, &same);
+    usual_light = pod_light_frame;
+    usual_light.tick = catalog_tick;
+    usual_light.valid = valid;
+    pod_light_frame = kept;
+    pod_light_table = counted;
+    ++usual_light_pictures;
+    usual_light_failed += !valid;
+    return valid;
 }
 
 // Vertex light of one lighting mode 3 mesh as rdLight_CalcVertexIntensities (0x490550) computes it inside
@@ -4918,7 +5288,7 @@ static int relight_fail(unsigned reason)
 static LightCorners *light_corner_entry(const ResidentMesh *resident)
 {
     const ptrdiff_t slot = resident - cache;
-    return slot >= 0 && slot < MAX_MESHES ? &light_corners[slot] : NULL;
+    return slot >= 0 && slot < (ptrdiff_t)cache_slots ? &light_corners[slot] : NULL;
 }
 
 // 18. Dezember (Punkt 61): the check in two parts, the header on CPU2, the faces also on the helper thread.
@@ -5412,7 +5782,9 @@ static int relight_pod_mesh(NativeMesh *native, int queue_mesh)
             twin = memo->resident;
             ++pod_memo_stats.twin_hits;
         } else {
+            capture_joint_geometry = native->joint != 0;
             twin = retain(native->mesh | 3, native->mesh, 0, false);
+            capture_joint_geometry = false;
             if (memo_way && twin) pod_memo_note(memo, native->mesh | 3, native->mesh, twin, false, NULL);
             else if (memo) {
                 ++pod_memo_stats.checks;
@@ -5535,7 +5907,7 @@ static uint32_t own_pod_light_generation = UINT32_MAX;
 static void relight_player_range(unsigned first, unsigned end, bool queue)
 {
     static unsigned last_tick = UINT32_MAX;
-    const uint64_t began = sceKernelGetSystemTimeWide();
+    const uint64_t began = diagnostic_clock();
     pod_relight.frames += last_tick != catalog_tick;
     last_tick = catalog_tick;
     relight_failed_count = 0;
@@ -5560,12 +5932,12 @@ static void relight_player_range(unsigned first, unsigned end, bool queue)
         own_pod_light = pod_light_frame;
         own_pod_light_generation = pod_generation;
     }
-    pod_relight.us += sceKernelGetSystemTimeWide() - began;
+    pod_relight.us += diagnostic_clock() - began;
 }
 
 // 10.22: the opponents' light. Until 10.19 they kept what the original had computed for them in the camera flight; since the fast path
-// draws them from the first picture on, nobody did and they shone white. The game's light follows the ground below a pod and is only
-// set while it draws one, so the opponents take the lights of the own pod. New meshes at once, the others in turn.
+// draws them from the first picture on, nobody did and they shone white. New meshes at once, the others in turn. 12.21: in the usual light
+// of the scene as in the game (read_usual_light); until then in the light of the own pod, which has the colour of the ground below it.
 // 11.21 (Punkt 61, Entscheidung des Nutzers): with marker opponent-light-helper (11.22) their vertex light and colours on the helper
 // thread as the own pod's (pod_light_queue, same exceptions: every 64th picture, menus, diagnosis pictures, new corner lists, arrays not
 // in one piece); flush_coarse_pods takes the colours and uploads them before the pods go out. Measured in 11.21: no gain.
@@ -5593,7 +5965,7 @@ static void relight_opponents(unsigned first)
         }
         if (!swapped) {
             kept = pod_light_frame;
-            pod_light_frame = own_pod_light;
+            pod_light_frame = !opponent_light_own && !preview_scene && !menu_models_scene && read_usual_light() ? usual_light : own_pod_light;
             pod_light_frame.tick = catalog_tick;
             swapped = true;
         }
@@ -5963,8 +6335,17 @@ static bool menu_set_add(uint32_t *keys, uint32_t *tags, unsigned size, uint32_t
     return false;
 }
 
+static uint32_t menu_next_node(void)
+{
+    const uint32_t instance = word(SCENE_INSTANCE);
+    return instance ? word(instance + SCENE_MODEL_NODES) : 0;
+}
+
 static void menu_original_add(uint32_t lifted)
 {
+    // 11.92: all faces of a mesh have the flags of its material.
+    const uint32_t faces = lifted ? word(lifted + 0x44 + offsetof(Mesh, faces)) : 0;
+    menu_order_original(lifted, faces && (word(faces + offsetof(Face, flags)) & 0x400), menu_next_node());
     if (lifted && menu_set_add(menu_original, menu_original_tag, MENU_ORIGINAL_SLOTS, menu_original_scene, lifted))
         ++menu_original_added;
 }
@@ -6060,7 +6441,195 @@ static void menu_refuse(uint32_t lifted, const Mesh *header, unsigned reason, co
         header ? header->face_count : 0, header ? (double)header->tint[3] : -1.0, menu_walk_in_pod);
 }
 
-static void menu_stage_mesh(uint32_t raw, uint32_t lifted, const VitaMeshProjection *view, bool mirrored)
+static unsigned menu_place_slot(uint32_t node)
+{
+    return (((node >> 2) * UINT32_C(2654435761)) >> 12) % MENU_PLACES;
+}
+
+// A mesh group of the walk. Of two placements of one model the later one counts, as in the original (one word per group).
+static void menu_place_add(uint32_t node, const float matrix[12])
+{
+    for (unsigned i = 0, slot = menu_place_slot(node); i < MENU_PLACES; ++i, slot = (slot + 1) % MENU_PLACES) {
+        if (menu_places[slot].scene == retain_frame && menu_places[slot].node != node) continue;
+        menu_places[slot].scene = retain_frame;
+        menu_places[slot].node = node;
+        memcpy(menu_places[slot].matrix, matrix, sizeof(menu_places[slot].matrix));
+        return;
+    }
+}
+
+static const float *menu_place_find(uint32_t node)
+{
+    for (unsigned i = 0, slot = menu_place_slot(node); i < MENU_PLACES; ++i, slot = (slot + 1) % MENU_PLACES) {
+        if (menu_places[slot].scene != retain_frame) return NULL;
+        if (menu_places[slot].node == node) return menu_places[slot].matrix;
+    }
+    return NULL;
+}
+
+// The joint of a raw mesh as a menu_joints index + 1. 0: none, or *refused (the original draws the mesh).
+static unsigned menu_joint(uint32_t raw, const VitaMeshProjection *view, bool *refused)
+{
+    *refused = false;
+    const int32_t points = menu_joints_on ? (int32_t)word(raw + 0x3c) >> 16 : 0;
+    if (!points) return 0;
+    const float *const other = points > 0 ? menu_place_find(word(raw + 0x28)) : NULL;
+    if (other && menu_joint_count < MENU_JOINTS
+        && mesh_joint_relative(menu_joints[menu_joint_count].relative, view->matrix, other)) {
+        menu_joints[menu_joint_count].points = (unsigned)points;
+        return ++menu_joint_count;
+    }
+    *refused = true;
+    return 0;
+}
+
+// The joint points of a staged mesh for this picture, after its light (a second placement has a buffer of its own by then).
+static bool menu_joint_update(const NativeMesh *native)
+{
+    ResidentMesh *const resident = (ResidentMesh *)native->resident;
+    const typeof(menu_joints[0]) *const joint = &menu_joints[native->joint - 1];
+    if (resident->joint_placed && !memcmp(resident->joint_matrix, joint->relative, sizeof(resident->joint_matrix))) return true;
+    Mesh header;
+    if (!resident->pod_geometry || !read_world(native->mesh + 0x44, &header, sizeof(header)) || header.face_count > MAX_POINTS
+        || header.point_count > MAX_POINTS || joint->points > header.point_count || resident->points > MAX_POINTS) return false;
+    static Face spare_faces[MAX_POINTS];
+    static float spare_points[MAX_POINTS][3], moved[MAX_POINTS][3];
+    static VitaGraphicsVertex vertices[MAX_POINTS];
+    const Face *const faces = mapped_span(header.faces, header.face_count * sizeof(*faces), spare_faces);
+    const float (*const points)[3] = mapped_span(header.points, joint->points * sizeof(*points), spare_points);
+    if (!faces || !points) return false;
+    for (unsigned i = 0; i < joint->points; ++i) mesh_joint_point(moved[i], joint->relative, points[i]);
+    memcpy(vertices, resident->pod_geometry, resident->points * sizeof(*vertices));
+    // The buffer holds the corners of all faces in their order (decode).
+    unsigned at = 0;
+    for (unsigned f = 0; f < header.face_count; ++f) {
+        uint32_t spare_corner[CLIP_INPUT_LIMIT];
+        const unsigned count = faces[f].count;
+        const uint32_t *const corner = count <= CLIP_INPUT_LIMIT && count <= resident->points - at
+            ? mapped_span(faces[f].xyz, count * sizeof(*corner), spare_corner) : NULL;
+        if (!corner) return false;
+        for (unsigned j = 0; j < count; ++j, ++at) {
+            if (corner[j] >= joint->points) continue;
+            vertices[at].x = moved[corner[j]][0];
+            vertices[at].y = moved[corner[j]][1];
+            vertices[at].z = moved[corner[j]][2];
+        }
+    }
+    if (at != resident->points || !vita_graphics_update_mesh_positions(&native->buffer, vertices, at)) return false;
+    memcpy(resident->joint_matrix, joint->relative, sizeof(resident->joint_matrix));
+    resident->joint_placed = true;
+    ++menu_stats.joint_uploads;
+    return true;
+}
+
+static void menu_check_soon(void)
+{
+    menu_check_left = MENU_CHECK_PICTURES;
+}
+
+// Start of a menu scene. last: start of the one before on this screen, 0 none.
+static void menu_check_begin(uint64_t now, uint64_t last)
+{
+    if (menu_check_left) --menu_check_left;
+    menu_check_break = now - last > MENU_CHECK_BREAK_US || menu_check_pod != menu_pod_root;
+    if (menu_check_break) menu_check_soon();
+    menu_check_pod = menu_pod_root;
+    menu_stats.check_all += menu_check_left != 0;
+}
+
+// What a mesh can change without other points or colours, from the header and the face the walk has read anyway: tint, scrolling texture,
+// cel, material, and for computed colours (0x432b80) the material's primitive colour.
+static uint32_t menu_mesh_state(uint32_t raw, uint32_t lifted, const Mesh *header, const Face *first, int32_t light)
+{
+    uint32_t words[16] = {(uint32_t)light, first->flags, (uint32_t)first->lighting, first->material, first->cel};
+    memcpy(words + 5, header->tint, sizeof(header->tint));
+    memcpy(words + 9, first->offset, sizeof(first->offset));
+    memcpy(words + 11, first->color, sizeof(first->color));
+    words[15] = first->cel == UINT32_MAX && first->material ? word(first->material + MATERIAL_CURRENT_CEL) : 0;
+    uint32_t hash = UINT32_C(2166136261);
+    for (unsigned i = 0; i < 16; ++i) hash = (hash ^ words[i]) * UINT32_C(16777619);
+    const uint32_t color_flags = word(lifted + 0x88) & 0xff;
+    if (color_flags) {
+        const uint32_t model = word(raw), material = model ? word(model) : 0, shader = model ? word(model + 12) : 0;
+        uint32_t rgba = 0;
+        if (shader) (void)read_world(shader + 0x22, &rgba, sizeof(rgba));
+        const uint32_t inputs[4] = {color_flags, model, material, rgba};
+        for (unsigned i = 0; i < 4; ++i) hash = (hash ^ inputs[i]) * UINT32_C(16777619);
+    }
+    return hash;
+}
+
+// Nothing speaks for other data: the mesh was drawn in the last picture (or in this one already) in the same state.
+static bool menu_check_calm(const ResidentMesh *mesh, uint32_t state)
+{
+    return mesh->menu_signed && menu_check_state[mesh - cache] == state
+        && (retain_previous_frame == retain_frame || retain_previous_frame + 1 == retain_frame);
+}
+
+// Does the entry still hold what the guest has at the mesh? false: refused, the original draws it. *mesh: decoded again, or NULL.
+static bool menu_check_content(ResidentMesh **mesh, uint32_t raw, uint32_t lifted, const Mesh *header, const Face *face, int32_t light,
+    bool joint, uint32_t origin, uint32_t origin_texture)
+{
+    ResidentMesh *const entry = *mesh;
+    const unsigned slot = (unsigned)(entry - cache);
+    if (retain_decoded) menu_check_soon();
+    const uint32_t state = menu_mesh_state(raw, lifted, header, face, light);
+    const bool calm = menu_check_calm(entry, state);
+    if (calm && menu_check_rare && !menu_check_left && (slot + retain_frame) % MENU_CHECK_PICTURES) {
+        ++menu_stats.check_skips;
+        return true;
+    }
+    ++menu_stats.checks;
+    // Pictures that drew the mesh without a check: what this one finds may have been wrong on the screen since then (check_late).
+    const uint32_t unchecked = calm && !menu_check_break ? retain_previous_frame - menu_check_frame[slot] : 0;
+    menu_check_state[slot] = state;
+    menu_check_frame[slot] = retain_frame;
+    // The signature belongs to the data of the decode, so it is taken right after it. 10.50 took it at the first use that got
+    // past colour stream, translucency and texture, which could be pictures later, after the guest had changed the data.
+    uint32_t inputs;
+    const uint64_t sig_began = menu_walk_timing ? sceKernelGetSystemTimeWide() : 0;
+    const uint32_t signature = menu_mesh_signature(raw, lifted, header, face, light, entry->pod_lit, &inputs);
+    if (menu_walk_timing) menu_stats.sig_us += sceKernelGetSystemTimeWide() - sig_began;
+    if (!signature) {
+        menu_refuse(lifted, header, MENU_REASON_DECODE, "signature");
+        return false;
+    }
+    if (retain_decoded || !entry->menu_signed) {
+        entry->menu_signed = true;
+        entry->menu_signature = signature;
+        entry->menu_color_inputs = inputs;
+        return true;
+    }
+    if (entry->menu_signature == signature) return true;
+    menu_check_soon();
+    if (unchecked) {
+        ++menu_stats.check_late;
+        if (unchecked > menu_stats.check_late_most) menu_stats.check_late_most = unchecked;
+        if (menu_stats.check_late_lines++ < MENU_CHECK_LINES)
+            fprintf(report, "menu_models_late screen=%" PRId32 " mesh=%08" PRIx32 " pictures=%" PRIu32 " points=%u faces=%u light=%" PRId32
+                " in_pod=%u\n", menu_models_screen, lifted, unchecked, header->point_count, header->face_count, light, menu_walk_in_pod);
+    }
+    // Same arrays, other content: once a stale entry (a new mesh of the same layout at this address), decoded again; after
+    // that, or when a draw of this scene uses it, the data change while the mesh is shown (animated, the original draws it).
+    // 10.59: also when the inputs of the colour function 0x432b80 changed: only the original recomputes the colours from them
+    // (nobody calls it for a skipped node), a new decode would read the old colours.
+    if (entry->menu_redecodes || retain_previous_frame == retain_frame || inputs != entry->menu_color_inputs) {
+        entry->menu_animated = true;
+        menu_refuse(lifted, header, MENU_REASON_ANIMATED, NULL);
+        return false;
+    }
+    capture_joint_geometry = joint;
+    *mesh = menu_retain(lifted, light == 3, origin, origin_texture, entry);
+    capture_joint_geometry = false;
+    if (*mesh) {
+        (*mesh)->menu_signed = true;
+        (*mesh)->menu_signature = signature;
+        (*mesh)->menu_color_inputs = inputs;
+    }
+    return true;
+}
+
+static void menu_stage_mesh(uint32_t raw, uint32_t lifted, const VitaMeshProjection *view, bool mirrored, unsigned joint)
 {
     Mesh header;
     if (!lifted || !read_world(lifted + 0x44, &header, sizeof(header))) {
@@ -6100,41 +6669,12 @@ static void menu_stage_mesh(uint32_t raw, uint32_t lifted, const VitaMeshProject
     uint32_t origin, origin_texture;
     const uint64_t retain_began = menu_walk_timing ? sceKernelGetSystemTimeWide() : 0;
     menu_origin(&header, &face, &origin, &origin_texture);
+    capture_joint_geometry = joint != 0;
     ResidentMesh *mesh = menu_retain(lifted, lit, origin, origin_texture, NULL);
+    capture_joint_geometry = false;
     if (menu_walk_timing) menu_stats.retain_us += sceKernelGetSystemTimeWide() - retain_began;
-    if (mesh && !mesh->menu_animated) {
-        // The signature belongs to the data of the decode, so it is taken right after it. 10.50 took it at the first use that got
-        // past colour stream, translucency and texture, which could be pictures later, after the guest had changed the data.
-        uint32_t inputs;
-        const uint64_t sig_began = menu_walk_timing ? sceKernelGetSystemTimeWide() : 0;
-        const uint32_t signature = menu_mesh_signature(raw, lifted, &header, &face, light, mesh->pod_lit, &inputs);
-        if (menu_walk_timing) menu_stats.sig_us += sceKernelGetSystemTimeWide() - sig_began;
-        if (!signature) {
-            menu_refuse(lifted, &header, MENU_REASON_DECODE, "signature");
-            return;
-        }
-        if (retain_decoded || !mesh->menu_signed) {
-            mesh->menu_signed = true;
-            mesh->menu_signature = signature;
-            mesh->menu_color_inputs = inputs;
-        } else if (mesh->menu_signature != signature) {
-            // Same arrays, other content: once a stale entry (a new mesh of the same layout at this address), decoded again; after
-            // that, or when a draw of this scene uses it, the data change while the mesh is shown (animated, the original draws it).
-            // 10.59: also when the inputs of the colour function 0x432b80 changed: only the original recomputes the colours from them
-            // (nobody calls it for a skipped node), a new decode would read the old colours.
-            if (mesh->menu_redecodes || retain_previous_frame == retain_frame || inputs != mesh->menu_color_inputs) {
-                mesh->menu_animated = true;
-                menu_refuse(lifted, &header, MENU_REASON_ANIMATED, NULL);
-                return;
-            }
-            mesh = menu_retain(lifted, lit, origin, origin_texture, mesh);
-            if (mesh) {
-                mesh->menu_signed = true;
-                mesh->menu_signature = signature;
-                mesh->menu_color_inputs = inputs;
-            }
-        }
-    }
+    if (mesh && !mesh->menu_animated && !menu_check_content(&mesh, raw, lifted, &header, &face, light, joint != 0, origin, origin_texture))
+        return;
     if (!mesh) {
         const char *why = retain_refusal ? retain_refusal : "unknown";
         menu_refuse(lifted, &header, !strcmp(why, "face_alpha") ? MENU_REASON_TRANSLUCENT
@@ -6149,6 +6689,11 @@ static void menu_stage_mesh(uint32_t raw, uint32_t lifted, const VitaMeshProject
     }
     if (mesh->translucent) {
         menu_refuse(lifted, &header, MENU_REASON_TRANSLUCENT, "resident");
+        return;
+    }
+    if (joint && !mesh->pod_lit) {
+        // Only a lit mesh gets a second buffer for a second placement (relight_pod_mesh). All figures of the game are lit.
+        menu_refuse(lifted, &header, MENU_REASON_JOINT, "unlit");
         return;
     }
     if (!win32_draw_world_texture(draw, mesh->object, &mesh->state.texture)) {
@@ -6169,8 +6714,24 @@ static void menu_stage_mesh(uint32_t raw, uint32_t lifted, const VitaMeshProject
     partial_native_add(lifted);
     coarse_pod_meshes[coarse_pod_count++] = (NativeMesh){
         .mesh = lifted, .buffer = mesh->buffer, .state = pod_cull(mesh->state, mirrored, &mesh->placement, view->matrix),
-        .view = *view, .resident = mesh, .elements = mesh->elements,
+        .view = *view, .resident = mesh, .elements = mesh->elements, .joint = joint,
+        .menu_group = (uint8_t)menu_order_native(lifted, menu_next_node()),
     };
+    menu_stats.joints += joint != 0;
+}
+
+// 11.63: with the joint of the mesh (menu_places).
+static void menu_stage(uint32_t raw, uint32_t lifted, const VitaMeshProjection *view, bool mirrored)
+{
+    bool refused = false;
+    const unsigned missing = coarse_pod_missing, joint = raw && lifted ? menu_joint(raw, view, &refused) : 0;
+    if (refused) {
+        menu_refuse(lifted, NULL, MENU_REASON_JOINT, "place");
+        menu_joint_refused = true;
+        return;
+    }
+    menu_stage_mesh(raw, lifted, view, mirrored, joint);
+    if (joint && coarse_pod_missing != missing) menu_joint_refused = true;
 }
 
 // The same as the old way below for a remembered mesh.
@@ -6210,7 +6771,7 @@ static void stage_coarse_pod_mesh(uint32_t raw, const VitaMeshProjection *view, 
     const uint32_t lifted = raw ? word(raw + 0x30) : 0;
     if (menu_walk) {
         const uint64_t began = menu_walk_timing ? sceKernelGetSystemTimeWide() : 0;
-        menu_stage_mesh(raw, lifted, view, mirrored);
+        menu_stage(raw, lifted, view, mirrored);
         if (menu_walk_timing) {
             menu_stats.stage_us += sceKernelGetSystemTimeWide() - began;
             ++menu_stats.stage_calls;
@@ -6453,8 +7014,8 @@ static bool cached_pod_mesh_outside(uint32_t raw, const VitaMeshProjection *view
     for (unsigned representation = 1; representation <= 2; ++representation) {
         const uint32_t key = source | representation;
         const unsigned first = mesh_cache_slot(key);
-        for (unsigned i = 0; i < MAX_MESHES; ++i) {
-            const ResidentMesh *resident = &cache[(first + i) % MAX_MESHES];
+        for (unsigned i = 0; i < cache_probes; ++i) {
+            const ResidentMesh *resident = &cache[(first + i) & (cache_slots - 1)];
             if (!resident->source) break;
             if (resident->source != key) continue;
             if (resident->rejected) break;
@@ -6596,6 +7157,7 @@ static void walk_coarse_pod_node(uint32_t address, const VitaMeshProjection *vie
         goto unsupported;
     }
     if (node->type == TRACK_GROUP) {
+        if (menu_walk && menu_joints_on) menu_place_add(address, view->matrix);
         if (!outside_meshes && !player && !coarse_actor_cull && !early_pod_cull
             && stage_pod_leaf(address, node, children, view, mirrored)) return;
         // 11.21: the records of the group's meshes are on their way while the first ones are staged (PodMemo).
@@ -6914,6 +7476,7 @@ static void publish_pod_plan(uint32_t root)
         catalog_building = true;
         pod_catalog_building = true;
         read_coarse_racers();
+        note_plumes();
         for (unsigned i = 0; i < 3; ++i) add_pod_catalog_root(player_coarse_nodes[i]);
         for (unsigned i = 0; i < coarse_actor_count; ++i) {
             for (unsigned j = 0; j < 3; ++j) add_pod_catalog_root(coarse_actors[i].nodes[j]);
@@ -7311,7 +7874,7 @@ void world_renderer_preview_begin(uint32_t viewport, uint32_t root)
 {
     if (preview_scene || preview_partial) partial_native_count = 0;
     native_order_node = UINT32_MAX;
-    native_order_placed = false;
+    native_order_placed = menu_order_live = false;
     preview_visit_lines = 0;
     preview_scene = preview_partial = false;
     if (!preview_native || !root || !viewport || active) return;
@@ -7353,7 +7916,7 @@ void world_renderer_preview_begin(uint32_t viewport, uint32_t root)
     render_pod_pose_count = 0;
     opaque_submitted = coarse_scene_drawn = coarse_hud_pass = false;
     pod_light_reset();
-    player_order_count = player_order_next = player_order_placed = 0;
+    player_order_count = player_order_next = player_order_placed = player_pod_groups_out = glow_groups = 0;
     hybrid_player_stack = player_effect_stack = partial_pod_stack = player_parts_stack = 0;
     pod_root_seen = coarse_pod_scene = false;
     catalog_scene = plan_requested = coarse_track_replaced = false;
@@ -7698,7 +8261,7 @@ static void menu_models_report(void)
         if (n > 0) used += (size_t)n;
     }
     unsigned occupied = 0, menu_entries = 0, animated = 0;
-    for (unsigned i = 0; i < MAX_MESHES; ++i) {
+    for (unsigned i = 0; i < cache_slots; ++i) {
         if (!cache[i].source) continue;
         ++occupied;
         menu_entries += cache[i].menu_entry;
@@ -7713,7 +8276,8 @@ static void menu_models_report(void)
         " reused=%u reused_race=%u relight=%u relight_cached=%u stale=%u stale_geometry=%u stale_texture=%u stale_content=%u"
         " stale_twin=%u stale_busy=%u stale_limit=%u shared_dropped=%u shared_unskipped=%u shared=%u settings_walked=%.1f"
         " flush_errors=%u abandoned=%u cache=%u/%u menu_entries=%u animated=%u generation=%u reasons=%s wide_nodes=%.1f"
-        " pending_nodes=%.1f light_sets=%.1f kept_nodes=%.1f\n",
+        " pending_nodes=%.1f light_sets=%.1f kept_nodes=%.1f joints=%.1f joint_uploads=%.1f order_groups=%.1f order_end=%.1f"
+        " order_full=%u shadows=%.1f shadow_after_pod=%u checks=%.1f check_skips=%.1f check_all=%u check_late=%u check_late_most=%u\n",
         menu_models_screen, menu_stats.scenes, menu_stats.rejected, menu_stats.reject_reason ? menu_stats.reject_reason : "-",
         menu_stats.intervals ? (double)menu_stats.frame_us / menu_stats.intervals : 0.0, menu_stats.scene_us / scenes,
         menu_stats.walk_us / scenes, menu_stats.light_us / scenes, menu_stats.native / scenes,
@@ -7723,9 +8287,12 @@ static void menu_models_report(void)
         menu_stats.stale[MENU_STALE_TEXTURE], menu_stats.stale[MENU_STALE_CONTENT], menu_stats.stale[MENU_STALE_TWIN],
         menu_stats.stale_busy, menu_stats.stale_limit, menu_stats.shared_dropped, menu_stats.shared_unskipped,
         menu_stats.shared_noted, menu_stats.settings_walked / scenes, menu_stats.flush_errors, menu_stats.abandoned,
-        occupied, (unsigned)MAX_MESHES, menu_entries, animated, pod_generation, used ? reasons : "-",
+        occupied, cache_slots, menu_entries, animated, pod_generation, used ? reasons : "-",
         menu_stats.wide_nodes / scenes, menu_stats.pending_nodes / scenes, menu_stats.light_sets_walked / scenes,
-        menu_stats.kept_nodes / scenes);
+        menu_stats.kept_nodes / scenes, menu_stats.joints / scenes, menu_stats.joint_uploads / scenes,
+        menu_stats.order_groups / scenes, menu_stats.order_end / scenes, menu_stats.order_full, menu_stats.shadows / scenes,
+        menu_stats.shadow_after_pod, menu_stats.checks / scenes, menu_stats.check_skips / scenes, menu_stats.check_all,
+        menu_stats.check_late, menu_stats.check_late_most);
     fprintf(report, "menu_light_async screen=%" PRId32 " queued=%.1f jobs=%u own=%u fallbacks=%u waits=%u overtaken=%u failed=%u checks=%u"
         " check_mismatches=%u\n", menu_models_screen, menu_stats.relight_queued / scenes, pod_light_stats.jobs, pod_light_stats.own_jobs,
         pod_light_stats.fallbacks, pod_light_stats.waits, pod_light_stats.overtaken, pod_light_stats.failed, pod_light_stats.checks,
@@ -7738,12 +8305,14 @@ static void menu_models_report(void)
     const uint64_t last_begin = menu_stats.last_begin;
     const unsigned refused_lines = menu_stats.refused_lines, node_lines = menu_stats.node_lines;
     const unsigned stale_lines = menu_stats.stale_lines, shared_lines = menu_stats.shared_lines;
+    const unsigned late_lines = menu_stats.check_late_lines;
     memset(&menu_stats, 0, sizeof(menu_stats));
     menu_stats.last_begin = last_begin;
     menu_stats.refused_lines = refused_lines;
     menu_stats.node_lines = node_lines;
     menu_stats.stale_lines = stale_lines;
     menu_stats.shared_lines = shared_lines;
+    menu_stats.check_late_lines = late_lines;
 }
 
 static void menu_models_reject(const char *reason)
@@ -7833,7 +8402,7 @@ void world_renderer_menu_models_begin(uint32_t viewport, int32_t screen)
     render_pod_pose_count = 0;
     opaque_submitted = coarse_scene_drawn = coarse_hud_pass = false;
     pod_light_reset();
-    player_order_count = player_order_next = player_order_placed = 0;
+    player_order_count = player_order_next = player_order_placed = player_pod_groups_out = glow_groups = 0;
     hybrid_player_stack = player_effect_stack = partial_pod_stack = 0;
     pod_root_seen = coarse_pod_scene = false;
     catalog_scene = plan_requested = coarse_track_replaced = false;
@@ -7848,7 +8417,8 @@ void world_renderer_menu_models_begin(uint32_t viewport, int32_t screen)
     for (unsigned i = 0; i < sizeof(player_effect_nodes) / sizeof(*player_effect_nodes); ++i)
         player_effect_nodes[i] = menu_pod_root ? parts[player_effect_parts[i]] : 0;
     player_cockpit_node = 0;
-    ++retain_frame;
+    if (!++retain_frame) ++retain_frame;
+    menu_joint_count = 0;
     menu_tick = UINT32_C(0x80000000) + ++preview_ticks;
     menu_cache_full = false;
     // Plans of the last race read cache entries on their thread; the menu walk may reuse those entries (retain).
@@ -7860,6 +8430,7 @@ void world_renderer_menu_models_begin(uint32_t viewport, int32_t screen)
     preview_scene = active = true;
     menu_models_scene = true;
     const uint64_t now = sceKernelGetSystemTimeWide();
+    menu_check_begin(now, menu_stats.last_begin);
     if (menu_stats.last_begin) {
         menu_stats.frame_us += now - menu_stats.last_begin;
         ++menu_stats.intervals;
@@ -7867,6 +8438,7 @@ void world_renderer_menu_models_begin(uint32_t viewport, int32_t screen)
     menu_stats.last_begin = menu_scene_started = now;
     if (!++menu_original_scene) ++menu_original_scene;
     menu_original_added = 0;
+    menu_order_begin();
     if (++menu_stats.scenes == 256) menu_models_report();
     menu_trace_frame = menu_trace_on && menu_stats.scenes == MENU_TRACE_SCENE;
     if (menu_trace_frame)
@@ -7938,7 +8510,7 @@ static bool menu_models_node(uint32_t address, uint32_t stack)
     partial_native_overflow = false;
     pod_reversed_two_sided = word(SCENE_DRAW_MODE) == 1;  // 09.12: reversed faces from both sides in the menus
     menu_walk = true;
-    menu_walk_in_pod = false;
+    menu_walk_in_pod = menu_joint_refused = false;
     walk_coarse_pod(address, &view, 0, 0, &visited, true, NULL, matrix_mirrors(placement));
     menu_walk = menu_walk_in_pod = false;
     pod_reversed_two_sided = false;
@@ -7967,6 +8539,12 @@ static bool menu_models_node(uint32_t address, uint32_t stack)
         menu_light_hash = menu_light_signature();
         const bool queue = menu_light_helper && pod_light_async && core3_helper_running() && (menu_tick & 63) && !menu_trace_frame;
         relight_player_range(before, coarse_pod_count, queue);
+        for (unsigned i = before; i < coarse_pod_count; ++i) {
+            const NativeMesh *const native = &coarse_pod_meshes[i];
+            if (!native->joint || menu_joint_update(native) || relight_failed_count == RELIGHT_FAILED_LIMIT) continue;
+            relight_failed[relight_failed_count++] = (typeof(relight_failed[0])){.mesh = native->mesh, .reason = 9,
+                .resident_points = native->resident->points, .buffer_vertices = native->buffer.vertex_count};
+        }
         // A mesh whose light cannot be recomputed goes to the original in all its placements (09.34); the nodes above it are no
         // longer whole, so the original traverses the whole root and skips only the native meshes.
         const unsigned dropped = preview_drop_unlit(before);
@@ -7977,6 +8555,10 @@ static bool menu_models_node(uint32_t address, uint32_t stack)
             menu_whole_clear();
             whole = false;
         }
+    }
+    if (menu_joint_refused) {
+        menu_whole_clear();
+        whole = false;
     }
     catalog_tick = race_tick;
     for (unsigned r = 0; r < MENU_REASON_COUNT; ++r) menu_stats.reasons[r] += menu_reason_walk[r];
@@ -7997,10 +8579,56 @@ static bool menu_models_node(uint32_t address, uint32_t stack)
     return false;
 }
 
+// The native meshes behind a shadow wait for their place in the face cache (flush_player_order). wait: false with a D3D scene open
+// already, the native meshes then all go out at once as until 11.91 (the next menu scene would not know of waiting groups).
+static void menu_order_groups_ready(bool wait)
+{
+    menu_order_live = menu_order_groups() != 0;
+    menu_order_most = 0;
+    if (!menu_order_live) return;
+    menu_order_done(word(CACHE_XYZ_USED), word(CACHE_FLUSHED));
+    menu_stats.order_groups += menu_order_groups();
+    menu_stats.order_full += menu_order_full();
+    for (unsigned i = 0; i < coarse_pod_count; ++i) {
+        NativeMesh *const mesh = &coarse_pod_meshes[i];
+        if (!mesh->menu_group) continue;
+        menu_order_most = mesh->menu_group;
+        if (!menu_order_on || !wait) continue;
+        PlayerOrderGroup *group = player_order_count ? &player_order[player_order_count - 1] : NULL;
+        if (!group || group->node != mesh->menu_group) {
+            group = &player_order[player_order_count++];
+            *group = (PlayerOrderGroup){.first = i, .node = mesh->menu_group};
+            menu_order_place(mesh->menu_group, &group->position, &group->generation);
+        }
+        ++group->count;
+        mesh->deferred = true;
+    }
+    player_order_placed = player_order_count;
+}
+
+// After the groups of this draw: the shadows in it, and those on a pod that should cover them (shadow_after_pod).
+static void menu_order_check(int32_t cache_index)
+{
+    if (cache_index < 0 || !opaque_submitted) return;
+    const unsigned most = !player_order_count ? menu_order_most : player_order_next ? player_order[player_order_next - 1].node : 0;
+    unsigned late;
+    menu_stats.shadows += menu_order_drawn((uint32_t)cache_index, word(CACHE_FLUSHED), most, &late);
+    menu_stats.shadow_after_pod += late;
+}
+
+static Win32Device3 *open_scene(void)
+{
+    for (unsigned i = 0; draw && i < WIN32_D3D_DEVICE_COUNT; ++i)
+        if (draw->d3d_devices[i].references && draw->d3d_devices[i].scene_open) return &draw->d3d_devices[i];
+    return NULL;
+}
+
 // Scene end of a menu scene: the native meshes go out now, ahead of the lists the viewport draws after the scene and of the 2D
 // menu, as the original draws its opaque scene first.
 static void menu_models_end(void)
 {
+    Win32Device3 *const device = open_scene();
+    menu_order_groups_ready(!device);
     menu_models_scene = false;
     menu_walk_stack = 0;
     // 10.54: the skip list belongs to this scene, its rdModel3_DrawMesh calls are over. 10.50 left preview_partial set until the next
@@ -8013,18 +8641,13 @@ static void menu_models_end(void)
     menu_end_faces = word(CACHE_FACES);
     menu_end_flushed = word(CACHE_FLUSHED);
     menu_draw_due = !menu_room_original;
-    if (!coarse_pod_count || opaque_submitted || !draw) return;
-    for (unsigned i = 0; i < WIN32_D3D_DEVICE_COUNT; ++i) {
-        Win32Device3 *device = &draw->d3d_devices[i];
-        if (!device->references || !device->scene_open) continue;
-        menu_models_flushing = true;
-        const uint64_t flush_began = menu_walk_timing ? sceKernelGetSystemTimeWide() : 0;
-        if (!world_renderer_flush(device)) ++menu_stats.flush_errors;
-        if (menu_walk_timing) menu_stats.flush_us += sceKernelGetSystemTimeWide() - flush_began;
-        menu_models_flushing = false;
-        ++menu_models_flushes;
-        return;
-    }
+    if (!coarse_pod_count || opaque_submitted || !device) return;
+    menu_models_flushing = true;
+    const uint64_t flush_began = menu_walk_timing ? sceKernelGetSystemTimeWide() : 0;
+    if (!world_renderer_flush(device)) ++menu_stats.flush_errors;
+    if (menu_walk_timing) menu_stats.flush_us += sceKernelGetSystemTimeWide() - flush_began;
+    menu_models_flushing = false;
+    ++menu_models_flushes;
 }
 
 static void note_partial_near(const float placement[12])
@@ -8043,6 +8666,8 @@ static bool coarse_pod_root(uint32_t address, uint32_t stack);
 
 bool world_renderer_coarse_pod_root(uint32_t address, uint32_t stack)
 {
+    if (pod_root_stack && address != POD_ROOT && stack >= pod_root_stack) pod_root_left = true;
+    if (active && (!computed_stack || stack >= computed_stack)) computed_stack = word(address) == COMPUTED ? stack : 0;
     WORKER_SCOPE(WORKER_IN_POD);
     const bool skip = coarse_pod_root(address, stack);
     // 11.20 (diagnosis, Punkt 61): inside which pod the original goes on drawing (see worker_samples.h).
@@ -8086,8 +8711,10 @@ static bool coarse_pod_root(uint32_t address, uint32_t stack)
     if (address == POD_ROOT) {
         if (pod_root_seen) return empty_pods;
         pod_root_seen = true;
+        pod_root_stack = stack;
         if (empty_pods) return true;
         read_coarse_racers();
+        note_plumes();
         if (pod_branch_frame) trace_branch_frame();
         return false;
     }
@@ -8296,6 +8923,7 @@ static bool coarse_pod_root(uint32_t address, uint32_t stack)
         return false;
     }
     if (player) {
+        note_pod_light(address);
         if (!hybrid_player) coarse_player_root = address;
         for (unsigned i = before; i < coarse_pod_count; ++i) coarse_pod_meshes[i].player = true;
         bool light_deferred = false;
@@ -8306,12 +8934,12 @@ static bool coarse_pod_root(uint32_t address, uint32_t stack)
             const uint32_t generation = word(CACHE_FLUSHED);
             PlayerOrderGroup *last = player_order_count ? &player_order[player_order_count - 1] : NULL;
             bool grouped = instance != 0;
-            if (grouped && last && last->first + last->count == before
+            if (grouped && last && !last->glow && last->first + last->count == before
                 && (last->node == node || player_order_count == PLAYER_ORDER_GROUPS)) {
                 last->count += coarse_pod_count - before;
             } else if (grouped && player_order_count < PLAYER_ORDER_GROUPS) {
                 player_order[player_order_count++] = (PlayerOrderGroup){before, coarse_pod_count - before, node,
-                    UINT32_MAX, generation};
+                    UINT32_MAX, generation, false};
             } else {
                 grouped = false;
             }
@@ -8385,7 +9013,7 @@ bool world_renderer_replaces(uint32_t group, unsigned visibility, bool bounds_en
             ++cpu2_plan_joins;
         }
         if (!cpu2_ready()) return old_group(group, WORLD_OLD_PLAN_STATE);
-        const uint64_t started = sceKernelGetSystemTimeWide();
+        const uint64_t started = diagnostic_clock();
         const unsigned index = cpu2_group_index(group);
         const bool allow_partial = keep_scene_nodes && mixed_ordered_track;
         if (word(SCENE_TRANSFORM_DEPTH)) return old_group(group, WORLD_OLD_TRANSFORMED);
@@ -8411,7 +9039,7 @@ bool world_renderer_replaces(uint32_t group, unsigned visibility, bool bounds_en
         if (ordered_scene_list && keep_scene_nodes) {
             register_track_draws(span);
             note_catalog_group(group, index);
-            cpu2_select_us += sceKernelGetSystemTimeWide() - started;
+            cpu2_select_us += diagnostic_clock() - started;
             // Keep the guest scene records intact until their real drawing routine.
             return false;
         }
@@ -8435,7 +9063,7 @@ bool world_renderer_replaces(uint32_t group, unsigned visibility, bool bounds_en
         ++frame.bypassed_groups;
         note_catalog_group(group, index);
         note_native_order();
-        cpu2_select_us += sceKernelGetSystemTimeWide() - started;
+        cpu2_select_us += diagnostic_clock() - started;
         return true;
     }
     if (original_coarse_track()) return false;
@@ -8572,13 +9200,363 @@ static bool replace_partial_track_mesh(uint32_t address, uint32_t mesh, unsigned
 }
 #endif
 
+// 12.08 (Punkt 92): parts of the course the catalog does not hold, because their place changes: the sky (nodes 0xd066, they follow the camera)
+// and what moves (ships, animated nodes). The geometry stays the same, so the resident copy is drawn with the matrix the game has on its
+// stack at this mesh. Measured in 12.05: the old way costs about 9 us per face, the sky of Dethro's Revenge has 252 of them in every picture.
+//
+// The sky tests the depth but does not write it (face flag 0x20), it has to come first: flush_sky, ahead of the first draw of the game in this
+// scene. Only below a node 0xd066 (12.15): layers on the ground have that flag too, on The Gauntlet they went under the ground as sky. Its parts lie on top of each other, so either all of them are native or none: a picture that finds one that cannot be native
+// ends it for this race. The first picture with a sky only prepares it.
+// Moving parts write depth and go out with the pods. A mesh placed twice in one picture shows its other side, as in the game (pod_cull).
+// A mesh placed twice counts as such for the picture after it too: the game knows of both before it draws the first.
+// The data are compared with those of the decode, in its first 30 pictures always, then for one part in eight; a part that changes goes back to
+// the game.
+// 12.09: also what glows (translucent, no depth writes) and moves, in the track and behind the pods in the scene: the smoke on Inferno
+// has up to 512 faces. It is drawn in the place the game gives it, as the groups of the own pod (player_order). Its texture may move
+// (material + 4, written by the game's animations): the shift is read in every picture. Marker single-glow-off: such parts as until 12.08.
+// 12.13: also parts of the course that keep their place but are not in the catalog, because their material changes: lava and water with a moving
+// texture or one picture after another. Inferno has up to 800 such faces in view. Everything that blends goes out in its place (order_glow).
+// Marker single-fixed-off: these as until 12.12.
+// Marker single-parts-off: all of it as until 12.07.
+enum { SINGLE_PARTS = 1024, SINGLE_LIMIT = 640, SKY_MESHES = 64, SINGLE_CHECK = 8, SINGLE_YOUNG = 30, SINGLE_TRIES = 60,
+    SINGLE_NEW = 16 };
+typedef struct {
+    uint32_t mesh, check, scene;  // converted mesh, check value of its data, last scene with it
+    ResidentMesh *resident;       // NULL: not decoded, or left to the game (done)
+    uint8_t tries, checks, count, before;  // placements in that scene and in the one ahead of it
+    bool done, sky, glow;
+    bool colored;                   // the game gives its points a colour of the material (0x432b80), tint: the one drawn last
+    uint32_t tint;
+} SinglePart;
+static SinglePart single_parts[SINGLE_PARTS];
+static unsigned single_part_count, single_lines, single_scene, single_new;  // the last: decoded in this picture
+static NativeMesh sky_meshes[SKY_MESHES];
+static unsigned sky_count, sky_seen, sky_left, sky_wait;  // in this picture: to draw, met, left to the game, not decoded yet
+static bool sky_ready, sky_blocked, sky_native;
+static struct { unsigned pictures, sky, moving, glow, tinted, left, changed, dust; } single_stats;
+
+static void reset_single_parts(void)
+{
+    memset(single_parts, 0, sizeof(single_parts));
+    single_part_count = single_lines = 0;
+    sky_count = sky_seen = sky_left = sky_wait = 0;
+    sky_ready = sky_blocked = sky_native = false;
+}
+
+static void begin_single_parts(void)
+{
+    ++single_scene;
+    single_new = 0;
+    if (sky_left) sky_blocked = true;
+    if (sky_blocked || sky_wait) sky_ready = false;
+    else if (sky_seen) sky_ready = true;
+    sky_count = sky_seen = sky_left = sky_wait = 0;
+    // Photo pairs: the second picture draws the pods on the old way, these parts as well.
+    sky_native = sky_ready && !original_player_frame;
+    if (!single_part_count || ++single_stats.pictures % 512) return;
+    fprintf(report, "single_parts load=%u pictures=%u parts=%u sky=%u moving=%u glow=%u tinted=%u left=%u changed=%u dust=%u sky_ready=%u sky_blocked=%u\n", loaded_race,
+        single_stats.pictures, single_part_count, single_stats.sky, single_stats.moving, single_stats.glow, single_stats.tinted, single_stats.left, single_stats.changed, single_stats.dust, sky_ready,
+        sky_blocked);
+}
+
+// 12.11: 0x432b80 gives the points of some meshes the primitive colour of their material, in every walk. The smoke of the game (model 147, 40
+// clouds with 64 faces each, on Inferno eight of them at once) fades in and out that way. rgba: that colour. False: not such a mesh.
+static bool material_color(uint32_t raw, uint32_t mesh, uint32_t *rgba, uint8_t *flags, bool *flat)
+{
+    const uint32_t material = word(raw), shader = material ? word(material + 12) : 0;
+    *rgba = 0;
+    *flags = 0;
+    if (!read_world(mesh + 0x88, flags, sizeof(*flags)) || !*flags || !material) return false;
+    if (shader) (void)read_world(shader + 0x22, rgba, sizeof(*rgba));
+    else *flags &= 4;  // white
+    *flat = (word(material) & 0x11) || (*flags & 4);
+    return true;
+}
+
+// Everything else the resident copy was made from. The game brings the converted mesh up to date in the walk that a native part skips
+// (material of the faces, texture shift), so what these come from counts too.
+static bool single_check(uint32_t raw, uint32_t mesh, const Mesh *header, uint32_t *check)
+{
+    static uint32_t spare[MAX_POINTS * 4];
+    Face face;
+    const unsigned n = header->point_count;
+    if (!n || n > MAX_POINTS || !header->face_count || !read_world(header->faces, &face, sizeof(face))) return false;
+    const uint32_t material = word(raw), source = word(raw + 0x34);
+    uint32_t hash = UINT32_C(2166136261), rgba;
+    uint8_t flags;
+    bool flat;
+    const bool colored = material_color(raw, mesh, &rgba, &flags, &flat);
+    const uint32_t *words = mapped_span(header->points, n * 3 * sizeof(*words), spare);
+    if (!words) return false;
+    hash = menu_hash_words(hash, words, n * 3);
+    // The points of the N64 model or the colours made from them once.
+    words = colored ? source ? mapped_span(source, n * 4 * sizeof(*words), spare) : NULL : mapped_span(header->colors, n * 4 * sizeof(*words), spare);
+    if (!words) return false;
+    hash = menu_hash_words(hash, words, n * 4);
+    hash = menu_hash_words(hash, (const uint32_t *)header->tint, 4);
+    // The texture may change (single_texture), and with it the material of the faces whenever the game draws the part.
+    const uint32_t state[] = {face.flags, face.cel, (uint32_t)face.lighting, header->face_count, header->points, material,
+        material ? word(material) : 0, flags};
+    hash = menu_hash_words(hash, state, sizeof(state) / sizeof(*state));
+    *check = menu_hash_words(hash, (const uint32_t *)face.offset, 2);
+    return true;
+}
+
+static const char *decode_single(SinglePart *part, uint32_t raw, const Mesh *header)
+{
+    Face face;
+    if (header->face_count > MAX_POINTS || !read_world(header->faces, &face, sizeof(face))) return "faces";
+    const bool translucent = face.flags & 2;
+    part->glow = translucent;
+    const bool layer = (face.flags & FACE_NO_DEPTH_WRITE) && !translucent;
+    part->sky = layer && computed_stack;
+    if (part->glow && single_glow_off) return "glow";
+    if (face.material && word(face.material + MATERIAL_CEL_COUNT) > 1) return "cels";
+    if (word(raw) && (word(word(raw)) & 0x80)) return "material";
+    if (!single_check(raw, part->mesh, header, &part->check)) return "check";
+    decoding_single = menu_static_decoding = true;
+    ResidentMesh *const resident = retain(part->mesh, part->mesh, 0, false);
+    decoding_single = menu_static_decoding = false;
+    if (!resident) return retain_refusal ? retain_refusal : "unknown";
+    if (resident->translucent != translucent) return "face_alpha";
+    part->glow = !part->sky && (resident->state.blend || layer);
+    if (part->glow && single_glow_off) return "glow";
+    uint32_t rgba;
+    uint8_t flags;
+    bool flat;
+    part->colored = material_color(raw, part->mesh, &rgba, &flags, &flat);
+    part->tint = ~rgba;  // the converted mesh has the colours of the last walk
+    if (part->colored && !vita_graphics_mesh_colors_possible(resident->points)) return "colors";
+    part->resident = resident;
+    return NULL;
+}
+
+static SinglePart *single_part(uint32_t raw, uint32_t mesh)
+{
+    unsigned slot = mesh_cache_slot(mesh) % SINGLE_PARTS;
+    while (single_parts[slot].mesh && single_parts[slot].mesh != mesh) slot = (slot + 1) % SINGLE_PARTS;
+    SinglePart *const part = &single_parts[slot];
+    if (!part->mesh) {
+        if (single_part_count == SINGLE_LIMIT) return NULL;
+        ++single_part_count;
+        part->mesh = mesh;
+    }
+    Mesh header = {0};
+    if (!part->done) {
+        // The game draws it, the next picture goes on. Not at the start of the scene: the sky needs all of its parts at once.
+        if (single_new >= SINGLE_NEW && (native_order_node != UINT32_MAX || native_mesh_count || coarse_pod_count)) return part;
+        ++single_new;
+        uint8_t tag[3];
+        const char *const reason = !read_world(mesh, tag, sizeof(tag)) || !read_world(mesh + 0x44, &header, sizeof(header)) ? "header"
+            : memcmp(tag, "aes", sizeof(tag)) ? "unconverted" : decode_single(part, raw, &header);
+        // Some reasons pass (not converted yet, no room for the upload in this picture).
+        const bool passing = reason && (!strcmp(reason, "unconverted") || !strcmp(reason, "texture_upload") || !strcmp(reason, "buffer_upload")
+            || !strcmp(reason, "capacity"));
+        part->done = !passing || ++part->tries == SINGLE_TRIES;
+        if (part->done && single_lines++ < 160)
+            fprintf(report, "single_part load=%u mesh=%08" PRIx32 " raw=%08" PRIx32 " sky=%u glow=%u native=%u reason=%s points=%u faces=%u"
+                " light=%u behind_pods=%u\n", loaded_race, mesh, raw, part->sky, part->glow, part->resident != NULL, reason ? reason : "-",
+                header.point_count, header.face_count, header.lighting, pod_root_left);
+    } else if (part->resident && (part->checks < SINGLE_YOUNG || !((catalog_tick + slot) % SINGLE_CHECK))) {
+        uint32_t check;
+        if (part->checks < SINGLE_YOUNG) ++part->checks;
+        if (!read_world(mesh + 0x44, &header, sizeof(header)) || !single_check(raw, mesh, &header, &check) || check != part->check) {
+            part->resident = NULL;
+            ++single_stats.changed;
+            if (single_lines++ < 160) fprintf(report, "single_part_changed load=%u mesh=%08" PRIx32 " sky=%u\n", loaded_race, mesh, part->sky);
+        }
+    }
+    return part;
+}
+
+// The colours of a part with a material colour, when that has changed: as 0x432b80 and then decode() make them.
+static bool single_colors(SinglePart *part, uint32_t raw)
+{
+    static uint32_t packed[MAX_POINTS], spare_source[MAX_POINTS][4];
+    static float colors[MAX_POINTS][4];
+    static Face spare_faces[MAX_POINTS];
+    uint32_t rgba;
+    uint8_t flags;
+    bool flat;
+    if (!part->colored || !material_color(raw, part->mesh, &rgba, &flags, &flat) || part->tint == rgba) return true;
+    Mesh header;
+    if (!read_world(part->mesh + 0x44, &header, sizeof(header)) || header.point_count > MAX_POINTS || header.face_count > MAX_POINTS) return false;
+    const uint32_t (*const source)[4] = mapped_span(word(raw + 0x34), header.point_count * sizeof(*source), spare_source);
+    const Face *const faces = mapped_span(header.faces, header.face_count * sizeof(*faces), spare_faces);
+    if (!source || !faces) return false;
+    static const float unit = 1.0f / 255.0f;
+    uint8_t bytes[4];
+    memcpy(bytes, &rgba, sizeof(bytes));
+    const float tint[4] = {flags & 1 ? bytes[0] * unit : 1.0f, flags & 1 ? bytes[1] * unit : 1.0f, flags & 1 ? bytes[2] * unit : 1.0f,
+        flags & 2 ? bytes[3] * unit : 1.0f};
+    for (unsigned i = 0; i < header.point_count; ++i) {
+        uint8_t point[4];
+        memcpy(point, &source[i][3], sizeof(point));
+        for (unsigned k = 0; k < 3; ++k) colors[i][k] = flat ? tint[k] : point[k] * tint[k] * unit;
+        colors[i][3] = flat && !(flags & 4) ? tint[3] : point[3] * tint[3] * unit;
+    }
+    const int32_t scene_light = (int32_t)word(SCENE_LIGHT_MODE);
+    unsigned written = 0;
+    for (unsigned i = 0; i < header.face_count; ++i) {
+        uint32_t spare[CLIP_INPUT_LIMIT];
+        static const float none[4];
+        const unsigned corners = faces[i].count;
+        const int32_t lighting = faces[i].lighting < scene_light ? faces[i].lighting : scene_light;
+        if (corners > CLIP_INPUT_LIMIT || corners > MAX_POINTS - written) return false;
+        const uint32_t *const positions = mapped_span(faces[i].xyz, corners * sizeof(*positions), spare);
+        if (!positions || !corners || positions[0] >= header.point_count) return false;
+        for (unsigned j = 0; j < corners; ++j) {
+            if (positions[j] >= header.point_count) return false;
+            const float *const color = colors[positions[j]];
+            double alpha = lighting ? color[3] : colors[positions[0]][3];
+            if (header.tint[3] != 1.0f) alpha = alpha * header.tint[3] * 0.5;
+            packed[written++] = part->resident->translucent ? pack_translucent_face_color(color, none, lighting, alpha)
+                : pack_opaque_face_color(color, none, lighting);
+        }
+    }
+    if (written != part->resident->points || !vita_graphics_update_mesh_colors(&part->resident->buffer, packed, written)) return false;
+    part->tint = rgba;
+    ++single_stats.tinted;
+    return true;
+}
+
+// The game adds 1 - shift / size of the texture to the coordinates (scene_walk.c walk_mesh, +0x8c). A repeating texture looks the same without the
+// whole 1, but the sky of Dethro's Revenge does not repeat: its coordinates run from -1 to 0, in 12.09 every part of it had one colour.
+static bool texture_shift(uint32_t raw, float bias[2])
+{
+    const uint32_t material = word(raw), shift = material ? word(material + 4) : 0, texture = material ? word(material + 8) : 0;
+    bias[0] = bias[1] = 1.0f;
+    if (!texture) return true;
+    const uint32_t size = word(texture + 4);
+    const int16_t width = (int16_t)size, height = (int16_t)(size >> 16);
+    if (width <= 0 || height <= 0) return false;
+    bias[0] = 1.0f - (float)(int16_t)shift / (float)width;
+    bias[1] = 1.0f - (float)(int16_t)(shift >> 16) / (float)height;
+    return true;
+}
+
+// The mesh about to be appended goes out at its own entry in the scene of the game (place_player_group). The walk has entered all meshes of the
+// group by now (scene_walk.c add_entries), this one is number slot of them.
+static bool order_glow(NativeMesh *native, uint32_t group, unsigned slot)
+{
+    const uint32_t instance = word(SCENE_INSTANCE), entries = instance ? word(instance + SCENE_MODEL_NODES) : 0;
+    Node header;
+    if (!hybrid_player || !player_cache_order || !instance || !read_world(group, &header, sizeof(header)) || slot >= header.count
+        || header.count > entries) return false;
+    const uint32_t node = entries - header.count + slot;
+    PlayerOrderGroup *const last = player_order_count ? &player_order[player_order_count - 1] : NULL;
+    if (last && last->glow && last->node + last->count == node && last->first + last->count == coarse_pod_count) {
+        ++last->count;
+    } else if (glow_groups < GLOW_GROUPS && player_order_count < PLAYER_ORDER_GROUPS) {
+        ++glow_groups;
+        player_order[player_order_count++] = (PlayerOrderGroup){coarse_pod_count, 1, node, UINT32_MAX, word(CACHE_FLUSHED), true};
+    } else {
+        return false;
+    }
+    native->deferred = true;
+    return true;
+}
+
+// The texture of this picture: the walk of the game takes it from the material each time (face_materials), an animation changes it there.
+static bool single_texture(uint32_t raw, const SinglePart *part, VitaGraphicsState *state)
+{
+    const ResidentMesh *const resident = part->resident;
+    const uint32_t material = word(raw), description = material ? word(material + 8) : 0;
+    const uint32_t texture = description && word(description + 0x1c) ? word(description + 0x38) : 0;
+    uint32_t object = resident->object;
+    if (texture) {
+        if (word(texture + MATERIAL_CEL_COUNT) != 1) return false;
+        const uint32_t system = word(texture + MATERIAL_TEXTURES);
+        object = system ? word(system + SYSTEM_TEXTURE_SOURCE) : 0;
+        if (!object || (object != resident->object && !state->blend && !win32_draw_retained_opaque(draw, object))) return false;
+    }
+    // 12.23 (Punkt 55): the ground dust stays with the game, whose draws win32_draw.c softens by their texture. From 12.11 to 12.21 its 16
+    // clouds (each with a mesh of its own) went out here like smoke, with depth writes and the opaque texture: hard wedges.
+    if (state->blend && !single_dust_native && win32_draw_texture_watched(object)) {
+        ++single_stats.dust;
+        return false;
+    }
+    return win32_draw_world_texture(draw, object, &state->texture);
+}
+
+// A mesh that stays in its place and that the catalog of this course does not hold.
+static bool catalog_never(uint32_t group, uint32_t raw)
+{
+    if (single_fixed_off || !partial_track || !cpu2_ready()) return false;
+    const unsigned index = cpu2_group_index(group);
+    if (index == scene_catalog->group_count) return true;
+    const WorldGroup *const span = &scene_catalog->groups[index].span;
+    for (unsigned i = 0; i < span->count; ++i) if (scene_catalog->meshes[span->first + i].mesh == raw) return false;
+    return true;
+}
+
+// A mesh of the course that is not in its catalog. True: drawn natively, the game leaves it out.
+static bool place_single(uint32_t group, uint32_t raw, unsigned slot, bool clip_far)
+{
+    const unsigned depth = word(SCENE_TRANSFORM_DEPTH);
+    if (single_parts_off || (pod_root_seen && !pod_root_left) || !catalog_scene || opaque_submitted || original_player_frame || render_pod_scope
+        || depth >= 32 || word(SCENE_DRAW_MODE) || (word(SCENE_FACE_FLAGS) & 0x602) || (word(0x00e996dc) & 0x6010) || word(MIRROR_MODE) == 1)
+        return false;
+    if ((!depth && !catalog_never(group, raw)) || word(raw + 0x3c) >> 16) return false;  // the latter: a joint, two matrices (mesh_joint.h)
+    const uint32_t mesh = word(raw + 0x30);
+    float placement[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    if (!mesh || (depth && !read_world(POD_MODEL_STACK + depth * sizeof(placement), placement, sizeof(placement)))) return false;
+    for (unsigned i = 0; i < 12; ++i) if (!isfinite(placement[i])) return false;
+    SinglePart *const part = single_part(raw, mesh);
+    if (!part) return false;
+    if (part->scene != single_scene) {
+        part->before = part->scene + 1 == single_scene ? part->count : 0;
+        part->count = 0;
+        part->scene = single_scene;
+    }
+    if (part->count < UINT8_MAX) ++part->count;
+    // Behind something else a sky would paint over the course: the game draws it in its place. And nothing goes ahead of the sky: until the
+    // first mesh of the catalog the game draws what is no sky.
+    const bool begun = native_order_node != UINT32_MAX || native_mesh_count || coarse_pod_count;
+    if (part->sky ? begun : !begun) return false;
+    sky_seen += part->sky;
+    NativeMesh native = {.mesh = mesh, .resident = part->resident, .view = camera};
+    if (part->resident) native.state = part->resident->state;
+    if (!part->resident || !single_texture(raw, part, &native.state)
+            || (part->sky ? sky_count == SKY_MESHES : !coarse_pod_capacity())) {
+        sky_left += part->sky && part->done && !part->resident;
+        sky_wait += part->sky && (!part->done || part->resident);
+        ++single_stats.left;
+        return false;
+    }
+    if (part->sky && !sky_native) return false;
+    if (!texture_shift(raw, native.view.uv_bias) || !single_colors(part, raw)) {
+        sky_wait += part->sky;
+        ++single_stats.left;
+        return false;
+    }
+    native.buffer = part->resident->buffer;
+    native.elements = part->resident->elements;
+    // Cull 2 and 3 are the two windings; 1 draws both sides.
+    if (native.state.cull > 1 && (part->count > 1 || part->before > 1) != matrix_mirrors(placement)) native.state.cull ^= 1;
+    mesh_transform_matrix(native.view.matrix, camera.matrix, placement);
+    if (!clip_far) native.view.far_plane = 0.0f;
+    ++frame.bypassed_meshes;
+    ++scene_scheduled_meshes;
+    if (part->sky) {
+        sky_meshes[sky_count++] = native;
+        ++single_stats.sky;
+        return true;
+    }
+    if (part->glow && !order_glow(&native, group, slot)) return false;
+    coarse_pod_meshes[coarse_pod_count++] = native;
+    ++*(part->glow ? &single_stats.glow : &single_stats.moving);
+    note_native_order();
+    return true;
+}
+
 bool world_renderer_replaces_mesh(uint32_t group, uint32_t mesh, unsigned slot, bool clip_far)
 {
     if (!active || preview_scene || coarse_track_replaced || ordered_scene_replay == 4) return false;
 #if VITA_GOG_WORLD_CULL
     if (general_course_track && catalog_cpu2)
         return (!world_renderer_track_root_packets_enabled() || track_root_keep_fallbacks) && !keep_scene_nodes
-            && replace_partial_track_mesh(group, mesh, slot, clip_far);
+            && (replace_partial_track_mesh(group, mesh, slot, clip_far) || place_single(group, mesh, slot, clip_far));
 #else
     (void)slot;
 #endif
@@ -8831,11 +9809,11 @@ static unsigned place_request(WorldCategory category, uint32_t mesh, uint32_t mo
         if (attempt < replay_player_first || attempt >= replay_player_limit) return 0;
     }
     ++category_totals[category].entered;
-    const uint64_t began = sceKernelGetSystemTimeWide();
+    const uint64_t began = diagnostic_clock();
     const unsigned replaced = place_mesh(mesh, model, category, live);
     if (diagnostic) fprintf(report, "world_replay_player object=%08" PRIx32 " placement=%08" PRIx32
         " accepted_faces=%u draw_order=%u attempt=%u\n", mesh, model, replaced, native_mesh_count, attempt);
-    category_totals[category].preparation_us += sceKernelGetSystemTimeWide() - began;
+    category_totals[category].preparation_us += diagnostic_clock() - began;
     return replaced;
 }
 
@@ -8939,21 +9917,24 @@ void world_renderer_scene_counter_times(uint64_t *pod_walk_us, unsigned *pod_wal
 static void finish_catalog_scene(void)
 {
     if (plan_requested) {
-        scene_first_join = sceKernelGetSystemTimeWide();
+        scene_first_join = diagnostic_clock();
         join_scene_plan();
-        fprintf(report, "world_catalog_scene scene=%u tick=%u load=%u view=%u submitted=%" PRIu64
-            " worker_start=%" PRIu64 " worker_end=%" PRIu64 " cpu=%u copied=%u"
-            " first_group_join=%" PRIu64 " wait=%" PRIu64 " tick_start=%" PRIu64 " tick_end=%" PRIu64
-            " groups=%u group_hash=%08" PRIx32 " early_groups=%u native_meshes=%u missing=%u walls=%u occluded=%u gxm=%u group_mask=",
-            scene_plan.scene_id, scene_plan.tick, loaded_race, (unsigned)(scene_plan.catalog - catalogs),
-            scene_plan.submitted, scene_plan.start, scene_plan.end,
-            scene_plan.processor, (unsigned)(sizeof(scene_plan.camera) + sizeof(scene_plan.projection)),
-            scene_first_join, scene_plan.wait, catalog_tick_start, catalog_tick_end,
-            scene_groups, scene_group_hash, scene_adopted, scene_scheduled_meshes, scene_missing, scene_wall_count,
-            scene_occluded, scene_plan.direct_gxm);
-        unsigned words = (scene_plan.catalog->group_count + 31) / 32;
-        for (unsigned i = 0; i < words; ++i) fprintf(report, "%s%08" PRIx32, i ? "," : "", scene_group_bits[i]);
-        fputc('\n', report);
+        // 11.87: the pieces after the first one have formats no filter knows. Until 11.86 the hexadecimal numbers came with every picture.
+        if (race_report_picture_lines()) {
+            fprintf(report, "world_catalog_scene scene=%u tick=%u load=%u view=%u submitted=%" PRIu64
+                " worker_start=%" PRIu64 " worker_end=%" PRIu64 " cpu=%u copied=%u"
+                " first_group_join=%" PRIu64 " wait=%" PRIu64 " tick_start=%" PRIu64 " tick_end=%" PRIu64
+                " groups=%u group_hash=%08" PRIx32 " early_groups=%u native_meshes=%u missing=%u walls=%u occluded=%u gxm=%u group_mask=",
+                scene_plan.scene_id, scene_plan.tick, loaded_race, (unsigned)(scene_plan.catalog - catalogs),
+                scene_plan.submitted, scene_plan.start, scene_plan.end,
+                scene_plan.processor, (unsigned)(sizeof(scene_plan.camera) + sizeof(scene_plan.projection)),
+                scene_first_join, scene_plan.wait, catalog_tick_start, catalog_tick_end,
+                scene_groups, scene_group_hash, scene_adopted, scene_scheduled_meshes, scene_missing, scene_wall_count,
+                scene_occluded, scene_plan.direct_gxm);
+            unsigned words = (scene_plan.catalog->group_count + 31) / 32;
+            for (unsigned i = 0; i < words; ++i) fprintf(report, "%s%08" PRIx32, i ? "," : "", scene_group_bits[i]);
+            fputc('\n', report);
+        }
         if ((ordered_track_blocks || catalog_subtrees) && (subtree_attempted || subtree_used)) {
             fprintf(report, "world_subtree_scene scene=%u tick=%u attempts=%u adopted=%u nodes=%u groups=%u hidden=%u meshes=%u us=%" PRIu64 "\n",
                 scene_plan.scene_id, scene_plan.tick, subtree_attempted, subtree_used, subtree_nodes, subtree_groups,
@@ -9048,7 +10029,7 @@ void world_renderer_end(void)
         track_records.mesh_count = track_records.next_count = track_records.queued = track_records.triangles = 0;
         track_records.original_skipped = track_records.declined = track_records.first = 0;
     }
-    if (plan_requested) scene_plan.producer_end = sceKernelGetSystemTimeWide();
+    if (plan_requested) scene_plan.producer_end = diagnostic_clock();
     if (!native_mesh_count) finish_catalog_scene();
     if (pod_plan.published) {
         const uint64_t producer_end = sceKernelGetSystemTimeWide();
@@ -9098,7 +10079,7 @@ void world_renderer_end(void)
                 pod_lod_highest[0], (double)pod_lod_threshold[0], pod_mirrored_meshes[1], pod_mirrored_meshes[0]);
     }
     replaced_count = 0;
-    frame.preparation_us = sceKernelGetSystemTimeWide() - frame.started;
+    frame.preparation_us = diagnostic_clock() - frame.started;
     if (!native_mesh_count && !coarse_pod_count) report_frame();
 }
 
@@ -9296,9 +10277,21 @@ static void report_legacy_meshes(void)
     }
 }
 
-void world_renderer_scene_mesh(uint32_t node)
+static void menu_order_mesh(uint32_t node, uint32_t mesh)
 {
-    if (menu_models_scene) ++menu_stats.original_draws;  // every rdModel3_DrawMesh of the scene, skipped ones included
+    if (!menu_order_groups()) return;
+    const uint32_t instance = word(SCENE_INSTANCE);
+    const uint32_t base = instance ? word(instance + SCENE_NODES) : 0;
+    const uint32_t index = base && node >= base ? (node - base) / SCENE_NODE_BYTES : SCENE_NODE_LIMIT;
+    if (index < SCENE_NODE_LIMIT) menu_order_draw(index, mesh, word(CACHE_XYZ_USED), word(CACHE_FLUSHED), partial_native_has);
+}
+
+void world_renderer_scene_mesh(uint32_t node, uint32_t mesh)
+{
+    if (menu_models_scene) {
+        ++menu_stats.original_draws;  // every rdModel3_DrawMesh of the scene, skipped ones included
+        menu_order_mesh(node, mesh);
+    }
     const bool native_order_pending = native_order_node != UINT32_MAX && !native_order_placed;
     if (player_order_placed >= player_order_count && !native_order_pending) return;
     const uint32_t instance = word(SCENE_INSTANCE);
@@ -9317,11 +10310,19 @@ void world_renderer_scene_mesh(uint32_t node)
 void world_renderer_abandon(void)
 {
     pod_light_reset();
-    native_mesh_count = coarse_pod_count = alpha_count = 0;
+    native_mesh_count = coarse_pod_count = alpha_count = sky_count = 0;
     player_order_count = player_order_next = player_order_placed = player_order_original_draws = 0;
+    player_pod_groups_out = glow_groups = 0;
     native_order_node = UINT32_MAX;
-    native_order_placed = false;
+    native_order_placed = menu_order_live = false;
     opaque_submitted = true;
+}
+
+// 11.54: the picture read a page of the running tick (race_tick.c view_image). Whatever it took from the lists of triggers and animations
+// is read again: prepare_track_tree looks at them only when their number changes.
+void world_renderer_forget_registries(void)
+{
+    track_trigger_count = track_animation_count = UINT32_MAX;
 }
 
 static uint32_t scene_end_position, scene_end_generation;
@@ -9348,6 +10349,7 @@ bool world_renderer_before_draw(Win32Device3 *device, bool depth_test, bool dept
     uint32_t vertex_buffer)
 {
     if (menu_draw_due && !active) menu_first_draw();
+    if (sky_count && !flush_sky(device)) return false;
     if (preview_draw_lines && preview_draw_lines <= 200) {
         fprintf(report, "preview_draw n=%u active=%u scene=%u pods=%u submitted=%u test=%u write=%u blend=%u texture=%08"
             PRIx32 "\n", preview_draw_lines++, active, preview_scene, coarse_pod_count, opaque_submitted, depth_test,
@@ -9414,7 +10416,9 @@ bool world_renderer_before_draw(Win32Device3 *device, bool depth_test, bool dept
             if (xyz >= CACHE_XYZ_POOL && xyz < CACHE_XYZ_POOL + CACHE_XYZ_LIMIT * 12)
                 cache_index = (int32_t)((xyz - CACHE_XYZ_POOL) / 12);
         }
-        const bool okay = flush_player_order(device, cache_index, false, blend && depth_test && !depth_write);
+        // In a menu a draw outside the face cache comes after the scene: panels and text lie over the models.
+        const bool okay = flush_player_order(device, cache_index, menu_order_live && cache_index < 0, blend && depth_test && !depth_write);
+        if (menu_order_live) menu_order_check(cache_index);
         if (!active && opaque_submitted) ++player_order_original_draws;
         return okay;
     }
@@ -9477,20 +10481,21 @@ void world_renderer_draw_end(void)
             native_order_holds);
     native_order_holds = 0;
     if (pod_relight.frames && !(catalog_tick & 127)) {
-        fprintf(report, "world_opponent_light tick=%u meshes=%u us=%" PRIu64 " queued=%u\n", catalog_tick, opponent_relit,
-            opponent_relight_us, opponent_queued);
+        fprintf(report, "world_opponent_light tick=%u meshes=%u us=%" PRIu64 " queued=%u usual=%u failed=%u\n", catalog_tick, opponent_relit,
+            opponent_relight_us, opponent_queued, usual_light_pictures, usual_light_failed);
         // 11.21 (Punkt 61): the pod meshes' records (PodMemo) and retain()'s search for pod meshes (slots per lookup); every 1024th
         // tick also the occupied cache slots.
         unsigned used = 0;
-        if (!(catalog_tick & 1023)) for (unsigned i = 0; i < MAX_MESHES; ++i) used += cache[i].source != 0;
+        if (!(catalog_tick & 1023)) for (unsigned i = 0; i < cache_slots; ++i) used += cache[i].source != 0;
         fprintf(report, "world_pod_stage tick=%u mode=%s hits=%u misses=%u stored=%u full=%u checks=%u mismatches=%u"
             " lookups=%" PRIu64 " probes_per_lookup=%.2f probes_most=%u cache_used=%u epoch=%" PRIu32 " twin_hits=%u refusal_hits=%u"
-            " light_mode_skips=%u light_mode_checks=%u light_mode_mismatches=%u transforms_skipped=%u\n",
+            " light_mode_skips=%u light_mode_checks=%u light_mode_mismatches=%u transforms_skipped=%u"
+            " cache_slots=%u cache_refused=%u cache_farthest=%u\n",
             catalog_tick, pod_stage_memo ? "memo" : "old", pod_memo_stats.hits, pod_memo_stats.misses, pod_memo_stats.stored,
             pod_memo_stats.full, pod_memo_stats.checks, pod_memo_stats.mismatches, pod_probes.lookups,
             pod_probes.lookups ? (double)pod_probes.probes / (double)pod_probes.lookups : 0.0, pod_probes.most, used, cache_epoch,
             pod_memo_stats.twin_hits, pod_memo_stats.refusal_hits, pod_light_mode_stats.skips, pod_light_mode_stats.checks,
-            pod_light_mode_stats.mismatches, pod_transforms_skipped);
+            pod_light_mode_stats.mismatches, pod_transforms_skipped, cache_slots, cache_refused, cache_farthest);
         if (pod_walk_timing)
             fprintf(report, "world_pod_walk_timing tick=%u frames=%u opponent_walk_us=%.1f own_walk_us=%.1f opponent_light_us=%.1f"
                 " opponent_finish_us=%.1f opponent_calls=%.2f\n", catalog_tick, pod_relight.frames,
@@ -9504,6 +10509,8 @@ void world_renderer_draw_end(void)
             pod_relight.failed, pod_relight.where[0], pod_relight.where[2], pod_relight.where[3],
             (double)pod_relight.us / pod_relight.frames, (double)pod_relight.upload_us / pod_relight.frames, light_corner_builds,
             light_corner_checks, light_corner_mismatches);
+        fprintf(report, "pod_light_table tick=%u pictures=%u drawn=%u differs=%u slot=%" PRIu32 " lamps=%" PRIu32 "\n", catalog_tick,
+            pod_light_table.pictures, pod_light_table.drawn, pod_light_table.differs, word(LIGHT_NUMBER), word(LIGHT_LAMPS));
         if (pod_light_stats.jobs || pod_light_stats.fallbacks)
             fprintf(report, "world_pod_light_async tick=%u core=%d frames=%u jobs=%u helper=%u own=%u fallbacks=%u waits=%u"
                 " wait_us_per_frame=%.1f overtaken=%u corners=%u failed=%u dropped=%u checks=%u check_mismatches=%u\n", catalog_tick,
@@ -9584,6 +10591,30 @@ static bool draw_fogged_mesh(const NativeMesh *mesh)
 {
     const VitaGraphicsState state = fogged(mesh->state);
     return vita_graphics_draw_mesh(draw->graphics, &state, 640, 480, &mesh->buffer, &mesh->view);
+}
+
+// The sky of this scene, ahead of everything else in it.
+static bool flush_sky(Win32Device3 *device)
+{
+    static RenderPodDraw packets[SKY_MESHES];
+    const unsigned count = sky_count;
+    if (!count) return true;
+    sky_count = 0;
+    read_scene_fog(device);
+    bool okay = true;
+    for (unsigned i = 0; i < count; ++i) {
+        packets[i] = (RenderPodDraw){fogged(sky_meshes[i].state), sky_meshes[i].buffer, sky_meshes[i].view};
+        draw->drawn_triangles += sky_meshes[i].elements / 3;
+        if (!render_thread_producer()) okay = draw_fogged_mesh(&sky_meshes[i]) && okay;
+    }
+    if (render_thread_producer())
+        okay = render_thread_run((RenderCommand){.operation = RENDER_POD_BATCH, .graphics = draw->graphics, .width = 640, .height = 480,
+            .pixels = packets, .count = count});
+    draw->drawn_batches += count;
+    frame.draws += count;
+    frame.submit_errors += !okay;
+    device->scene_changed = true;
+    return okay;
 }
 
 static bool flush_coarse_pods(Win32Device3 *device)
@@ -9684,14 +10715,16 @@ static bool flush_player_order(Win32Device3 *device, int32_t cache_index, bool e
         if (end) reason = PLAYER_ORDER_END;
         else if (group->generation != generation) reason = PLAYER_ORDER_FLUSHED;
         else if (cache_index >= 0 && (uint32_t)cache_index >= group->position) reason = PLAYER_ORDER_CACHE;
-        else if (translucent && cache_index >= 0 && player_order_next && player_order_next < player_order_placed
-            && !pod_beam_original) reason = PLAYER_ORDER_AHEAD;
+        else if (translucent && cache_index >= 0 && player_pod_groups_out && !group->glow && player_order_next < player_order_placed
+            && !pod_beam_original && !menu_order_live) reason = PLAYER_ORDER_AHEAD;
         else break;
         if (pod_branch_frame) fprintf(pod_branch_file, "pod_order_flush tick=%u group=%u reason=%u cache_index=%d"
             " position=%u original_draws=%u\n", catalog_tick, player_order_next, reason, (int)cache_index,
             group->position, player_order_original_draws);
-        ++player_order_reasons[reason];
+        if (!menu_order_live) ++player_order_reasons[reason];
+        else menu_stats.order_end += reason == PLAYER_ORDER_END;
         okay = flush_player_group(device, group) && okay;
+        player_pod_groups_out += !group->glow;
         ++player_order_next;
     }
     return okay;
@@ -9720,7 +10753,7 @@ bool world_renderer_shadow_suspect(uint32_t vertex_buffer)
 {
     int32_t index;
     uint32_t generation;
-    if (!player_order_next) return false;
+    if (!player_pod_groups_out || menu_order_live) return false;  // menus: menu_order_check
     world_renderer_cache_position(vertex_buffer, &index, &generation);
     return index >= 0 && generation == scene_end_generation && (uint32_t)index + 3 <= scene_end_position;
 }
@@ -9754,6 +10787,7 @@ bool world_renderer_pods_before(Win32Device3 *device, int32_t index, uint32_t ge
             player_order[player_order_next].position, player_order_original_draws);
         ++player_order_reasons[PLAYER_ORDER_CACHE];
         okay = flush_player_group(device, &player_order[player_order_next]) && okay;
+        player_pod_groups_out += !player_order[player_order_next].glow;
         ++player_order_next;
     }
     return okay;
@@ -9780,68 +10814,85 @@ void world_renderer_note_hud_queue(unsigned batches, bool at_native)
     ++hud_queue_end_frames;
     hud_queue_end_batches += batches;
     // Near-plane sprites drawn after a group of the own pod lie on top of it (the shadow until 09.52).
-    if (player_order_next) ++hud_queue_after_pod;
+    if (player_pod_groups_out && !menu_order_live) ++hud_queue_after_pod;
+}
+
+static bool submit_world_draws(const VitaWorldDraw *draws, unsigned count, unsigned *meshes, unsigned *faces)
+{
+    if (!count) return true;
+    const VitaWorldProjection *view = &scene_plan.packet_projection;
+    if (render_thread_producer())
+        return render_thread_run((RenderCommand){.operation = RENDER_WORLD_BATCH,
+            .graphics = draw->graphics, .width = 640, .height = 480, .pixels = draws,
+            .world_projection = *view, .count = count,
+            .world_scene = scene_plan.scene_id, .world_tick = scene_plan.tick});
+    bool drawn = true;
+    vita_graphics_world_batch_begin(draw->graphics, 640, 480, view);
+    for (unsigned i = 0; i < count; ++i) {
+        if (vita_graphics_world_batch_mesh(draw->graphics, &draws[i].state, 640, 480, &draws[i].mesh, view->direct_gxm)) {
+            ++*meshes;
+            *faces += draws[i].mesh.count / 3;
+        } else drawn = false;
+    }
+    vita_graphics_world_batch_end(draw->graphics);
+    return drawn;
 }
 
 bool world_renderer_flush(Win32Device3 *device)
 {
+    if (sky_count && !flush_sky(device)) return false;
     if ((!native_mesh_count && !coarse_pod_count) || active || opaque_submitted) return true;
 
-    const uint64_t started = sceKernelGetSystemTimeWide();
+    const uint64_t started = diagnostic_clock();
     finish_catalog_scene();
     if (!native_mesh_count && coarse_pod_count) {
         const bool drew = flush_coarse_pods(device);
         opaque_submitted = true;
-        frame.submission_us += sceKernelGetSystemTimeWide() - started;
+        frame.submission_us += diagnostic_clock() - started;
         report_frame();
         return drew;
     }
     read_scene_fog(device);
     if (catalog_scene) {
+        // The opaque ones from the front, those with holes from the back of the array, both in the order of the tree.
+        unsigned opaque = 0, holes = 0, hole_faces = 0;
+        for (unsigned i = 0; i < native_mesh_count; ++i) holes += cutout_state(&native_mesh[i].state);
+        unsigned next_hole = native_mesh_count - holes;
         for (unsigned i = 0; i < native_mesh_count; ++i) {
             const NativeMesh *mesh = &native_mesh[i];
-            ordered_world[i] = planned_world[mesh->catalog_index];
-            ordered_world[i].state = fogged(ordered_world[i].state);
-            ordered_world[i].state.texture = mesh->state.texture;
-            if (replay_cpu2_two_sided) ordered_world[i].state.cull = 1;
+            const bool cutout = cutout_state(&mesh->state);
+            VitaWorldDraw *const packet = &ordered_world[cutout ? next_hole++ : opaque++];
+            *packet = planned_world[mesh->catalog_index];
+            packet->state = fogged(packet->state);
+            packet->state.texture = mesh->state.texture;
+            if (replay_cpu2_two_sided) packet->state.cull = 1;
             draw->drawn_triangles += mesh->elements / 3;
+            if (cutout) hole_faces += mesh->elements / 3;
             frame.raw_draws += mesh->raw;
         }
-        bool queued = true;
         unsigned submitted_meshes = 0, submitted_faces = 0;
-        const VitaWorldProjection *view = &scene_plan.packet_projection;
-        if (render_thread_producer()) {
-            queued = render_thread_run((RenderCommand){.operation = RENDER_WORLD_BATCH,
-                .graphics = draw->graphics, .width = 640, .height = 480, .pixels = ordered_world,
-                .world_projection = *view, .count = native_mesh_count,
-                .world_scene = scene_plan.scene_id, .world_tick = scene_plan.tick});
-        } else {
-            vita_graphics_world_batch_begin(draw->graphics, 640, 480, view);
-            for (unsigned i = 0; i < native_mesh_count; ++i) {
-                const VitaWorldDraw *packet = &ordered_world[i];
-                if (vita_graphics_world_batch_mesh(draw->graphics, &packet->state, 640, 480,
-                        &packet->mesh, view->direct_gxm)) {
-                    ++submitted_meshes;
-                    submitted_faces += native_mesh[i].elements / 3;
-                } else queued = false;
-            }
-            vita_graphics_world_batch_end(draw->graphics);
-        }
+        bool queued = submit_world_draws(ordered_world, opaque, &submitted_meshes, &submitted_faces);
         if (cpu2_groups) {
             fprintf(report, "world_cpu2_submit tick=%u groups=%u mesh_packets=%u drawn_meshes=%u drawn_faces=%u"
-                " order_hash=%08" PRIx32 " old_opaque_faces=%u old_alpha_faces=%u queued=%u\n",
+                " order_hash=%08" PRIx32 " old_opaque_faces=%u old_alpha_faces=%u queued=%u cutout_packets=%u cutout_faces=%u\n",
                 catalog_tick, cpu2_groups, native_mesh_count, submitted_meshes, submitted_faces, scene_group_hash,
-                frame.old_opaque_faces, frame.old_alpha_faces, queued);
+                frame.old_opaque_faces, frame.old_alpha_faces, queued, holes, hole_faces);
         }
         device->scene_changed |= queued;
         frame.submit_errors += !queued;
         queued = flush_coarse_pods(device) && queued;
+        if (holes) {
+            const bool drew = submit_world_draws(ordered_world + opaque, holes, &submitted_meshes, &submitted_faces);
+            frame.submit_errors += !drew;
+            queued = drew && queued;
+        }
         draw->drawn_batches += native_mesh_count;
         frame.draws += native_mesh_count;
-        frame.queued_bytes += native_mesh_count * sizeof(*ordered_world) + sizeof(*view);
+        frame.queued_bytes += native_mesh_count * sizeof(*ordered_world)
+            + (1 + (opaque && holes)) * sizeof(scene_plan.packet_projection);
         opaque_submitted = true;
         native_mesh_count = 0;
-        frame.submission_us += sceKernelGetSystemTimeWide() - started;
+        frame.submission_us += diagnostic_clock() - started;
         report_frame();
         return queued;
     }
@@ -9866,7 +10917,7 @@ bool world_renderer_flush(Win32Device3 *device)
         frame.raw_draws += native_mesh[i].raw;
     }
     opaque_submitted = true;
-    frame.submission_us += sceKernelGetSystemTimeWide() - started;
+    frame.submission_us += diagnostic_clock() - started;
     if (!alpha_count) {
         native_mesh_count = 0;
         report_frame();
@@ -9889,7 +10940,7 @@ bool world_renderer_flush_alpha(Win32Device3 *device)
     if (active || !alpha_count) return flush_player_order(device, -1, true, false);
     if (!flush_player_order(device, -1, true, false)) return false;
 
-    const uint64_t started = sceKernelGetSystemTimeWide();
+    const uint64_t started = diagnostic_clock();
     qsort(alpha_faces, alpha_count, sizeof(alpha_faces[0]), compare_alpha);
     unsigned last = MAX_NATIVE_MESHES;
     for (unsigned i = 0; i < alpha_count; ++i) {
@@ -9917,7 +10968,7 @@ bool world_renderer_flush_alpha(Win32Device3 *device)
         ++frame.alpha_draws;
     }
     native_mesh_count = alpha_count = 0;
-    frame.submission_us += sceKernelGetSystemTimeWide() - started;
+    frame.submission_us += diagnostic_clock() - started;
     report_frame();
     return frame.submit_errors == 0;
 }
